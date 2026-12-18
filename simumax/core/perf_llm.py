@@ -1,294 +1,95 @@
 """performance model for LLM"""
 
 from abc import ABC, abstractmethod
-from dataclasses import dataclass
 import os
 import math
 import json
-import heapq
 from copy import deepcopy
 from typing import List, Union, Dict, Tuple
 from sympy import divisors
 from pprint import pprint
 import pandas as pd
-from simumax.core.base_struct import PathDebugContext, RecomputeStatus
-from simumax.core.config import StrategyConfig, SystemConfig, ModelConfig, set_capture_graph_only, TMP_PATH, SIMU_CHECK, SIMU_DEBUG, ENABLE_SIMU_GRAPH
-from simumax.core.base_struct import InputOutputInfo, TensorSize, Result
-from simumax.core.model_struct import ActivationInfo
-from simumax.core.transformer.language_model import LLMModel, PeakPoint
+from simumax.core.config import validate_pp_schedule_support, StrategyConfig, SystemConfig, ModelConfig, set_capture_graph_only, TMP_PATH, SIMU_CHECK, SIMU_DEBUG, ENABLE_SIMU_GRAPH
+from simumax.core.model_struct import (
+    ModuleMemoryInfo,
+    PathDebugContext,
+    Result,
+)
+from simumax.core.tensor import TensorSize
+from simumax.core.optimizer_state import uses_layer_wise_sharding
+from simumax.core import module_forward_call
+from simumax.core.transformer.language_model import (
+    LLMModel,
+    PeakPoint,
+    collect_all_gemm_cost_info,
+    compute_model_activations,
+)
+from simumax.core.transformer.language_model_analysis import (
+    comp_fwd_activations,
+    comp_bwd_activations,
+)
+import simumax.core.pipeline_parallel as pipeline_parallel
 from simumax.core.graph import SimuONNXGraphBuilder, visualize_with_graphviz
+from simumax.core.runtime_perf import (
+    build_interleaved_pp_schedule_job_queues,
+    calculate_1f1b_bubble_schedule,
+    chunk_time_summary,
+    dp_optim_exposed_time,
+    dp_times,
+    optimizer_memory_times,
+    parameter_numel_summary,
+    phase_fwd_bwd_time,
+    pp_1f1b_total_time,
+    run_interleaved_pp_schedule_job_queues,
+    single_batch_phase_inputs,
+    stage_duration_times,
+    throughput_metrics,
+)
 from simumax.core.simu_runner import run_simulation
 from simumax.core.trace_export import (
     export_pipeline_schedule_trace,
     normalize_schedule_records,
 )
+from simumax.core.perf_profiles import (
+    CachedChunkProfile,
+    CachedLeafActivationProfile,
+    CachedUnitModelProfile,
+    CachedUnitRuntimeProfile,
+    LAYOUT_DECODER,
+    LAYOUT_EMBEDDING,
+    LAYOUT_LOSS,
+    LAYOUT_MTP,
+    LAYOUT_MTP_EMBEDDING,
+    LAYOUT_MTP_LOSS,
+    StageLayout,
+    _LLM_CHUNK_PROFILE_CACHE,
+    _LLM_UNIT_MODEL_PROFILE_CACHE,
+    _LLM_UNIT_RUNTIME_PROFILE_CACHE,
+    _SEARCH_CACHE_ASSEMBLY_ONLY_STRATEGY_FIELDS,
+    _SearchLeafState,
+    _SearchRecomputeRegion,
+    _SearchDiscardReplayState,
+    _SearchActivationModel,
+    estimate_straggler_increase_ratio,
+    get_effective_straggler_sample_count,
+)
+
+from simumax.core.perf_pipeline_layout import (
+    FIRST_CHUNK,
+    LAST_CHUNK,
+    MIDDLE_CHUNK,
+    PerfPipelineLayoutMixin,
+)
+from simumax.core.perf_runtime_summary import PerfRuntimeSummaryMixin
+from simumax.core.perf_memory_analysis import PerfMemoryAnalysisMixin
 from simumax.core.utils import (
     HumanReadableSize,
     human_readable_bytes,
     convert_final_result_to_human_format,
-    get_pp_stage_representative_rank,
     get_pp_p2p_comm_size,
     merge_dict,
     rm_tmp
 )
-
-FIRST_CHUNK = "first_stage_chunk"
-MIDDLE_CHUNK = "middle_stage_chunk"
-LAST_CHUNK = "last_stage_chunk"
-STRAGGLER_BASE_FACTOR = 0.09
-
-
-# Search-only caches should be keyed by every strategy field that can change a
-# unit's own local single-batch behavior. Candidate assembly knobs such as
-# `pp_size` / `micro_batch_num` / PP networking stay out so they can be
-# recomputed per layout.
-_SEARCH_CACHE_ASSEMBLY_ONLY_STRATEGY_FIELDS = {
-    "world_size",
-    "pp_size",
-    "micro_batch_num",
-    "num_layers_in_first_pipeline_stage",
-    "num_layers_in_last_pipeline_stage",
-    "account_for_embedding_in_pipeline_split",
-    "account_for_loss_in_pipeline_split",
-    "interleaving_size",
-    "microbatch_group_size_per_vp_stage",
-    "pp_comm_async",
-    "enable_straggler_model",
-    "pp_net",
-    "dp_net",
-    "edp_net",
-    # Derived assembly/report fields; keeping them would only fragment hits.
-    "global_batch_size",
-    "parallelism",
-    "recompute_status",
-    "shard_size",
-    "net",
-}
-
-
-class CachedChunkProfile:
-    # Keep only summary objects here. Reusing a full LLMModel across layout tasks
-    # leaks the old strategy/system references and can corrupt later assembly.
-    def __init__(
-        self,
-        *,
-        layer_num: int,
-        main_grad_element_size: int,
-        model_info,
-        compute_info,
-        cost_info,
-        all_gemm_cost_info,
-        miss_efficiency=None,
-    ) -> None:
-        self.layer_num = layer_num
-        self.main_grad_element_size = main_grad_element_size
-        self._model_info = model_info
-        self._compute_info = compute_info
-        self._cost_info = cost_info
-        self._all_gemm_cost_info = deepcopy(all_gemm_cost_info)
-        self._miss_efficiency = deepcopy(miss_efficiency or {})
-
-    @classmethod
-    def from_model_chunk(cls, model_chunk: LLMModel, miss_efficiency=None):
-        return cls(
-            layer_num=model_chunk.layer_num,
-            main_grad_element_size=model_chunk.main_grad_element_size,
-            model_info=model_chunk.get_model_info(),
-            compute_info=model_chunk.get_compute_info(),
-            cost_info=model_chunk.get_cost_info(),
-            all_gemm_cost_info=model_chunk.get_all_gemm_cost_info(),
-            miss_efficiency=miss_efficiency,
-        )
-
-    def get_model_info(self):
-        return self._model_info
-
-    def get_compute_info(self):
-        return self._compute_info
-
-    def get_cost_info(self):
-        return self._cost_info
-
-    def get_all_gemm_cost_info(self):
-        return deepcopy(self._all_gemm_cost_info)
-
-    @property
-    def miss_efficiency(self):
-        return self._miss_efficiency
-
-
-@dataclass(frozen=True)
-class CachedLeafActivationProfile:
-    full_name: str
-    current_full_module_path: str
-    enable_recompute: bool
-    recompute_status: str
-    offload_inputs: bool
-    input_mem_bytes: float
-    activation_mem_cache: float
-    fwd_peak_mem_no_cache: float
-    bwd_peak_mem_no_cache: float
-
-
-class CachedUnitRuntimeProfile:
-    def __init__(
-        self,
-        *,
-        compute_info,
-        cost_info,
-        all_gemm_cost_info,
-        leaf_profiles,
-        miss_efficiency,
-    ) -> None:
-        self._compute_info = compute_info
-        self._cost_info = cost_info
-        self._all_gemm_cost_info = deepcopy(all_gemm_cost_info)
-        self._leaf_profiles = tuple(leaf_profiles)
-        self._miss_efficiency = deepcopy(miss_efficiency)
-
-    @classmethod
-    def from_model_chunk(cls, model_chunk: LLMModel):
-        leaf_profiles = []
-        for leaf in model_chunk.get_all_leaf_modules():
-            act_info = leaf.get_act_info()
-            leaf_profiles.append(
-                CachedLeafActivationProfile(
-                    full_name=leaf.full_name,
-                    current_full_module_path=leaf.current_full_module_path,
-                    enable_recompute=leaf.enable_recompute,
-                    recompute_status=leaf.recompute_status,
-                    offload_inputs=leaf.offload_inputs,
-                    input_mem_bytes=leaf.all_input_element_num(),
-                    activation_mem_cache=act_info.activation_mem_cache,
-                    fwd_peak_mem_no_cache=act_info.fwd_peak_mem_no_cache,
-                    bwd_peak_mem_no_cache=act_info.bwd_peak_mem_no_cache,
-                )
-            )
-        return cls(
-            compute_info=model_chunk.get_compute_info(),
-            cost_info=model_chunk.get_cost_info(),
-            all_gemm_cost_info=model_chunk.get_all_gemm_cost_info(),
-            leaf_profiles=leaf_profiles,
-            miss_efficiency=deepcopy(getattr(model_chunk.system, "miss_efficiency", {})),
-        )
-
-    @property
-    def compute_info(self):
-        return self._compute_info
-
-    @property
-    def cost_info(self):
-        return self._cost_info
-
-    @property
-    def all_gemm_cost_info(self):
-        return deepcopy(self._all_gemm_cost_info)
-
-    @property
-    def leaf_profiles(self):
-        return self._leaf_profiles
-
-    @property
-    def miss_efficiency(self):
-        return self._miss_efficiency
-
-
-class CachedUnitModelProfile:
-    def __init__(self, *, main_grad_element_size: int, model_info) -> None:
-        self.main_grad_element_size = main_grad_element_size
-        self._model_info = model_info
-
-    @classmethod
-    def from_model_chunk(cls, model_chunk: LLMModel):
-        return cls(
-            main_grad_element_size=model_chunk.main_grad_element_size,
-            model_info=model_chunk.get_model_info(),
-        )
-
-    @property
-    def model_info(self):
-        return self._model_info
-
-
-class _SearchLeafState:
-    def __init__(
-        self,
-        leaf_profile: CachedLeafActivationProfile,
-        *,
-        layer_idx: int | None = None,
-        unit_tag: str = "",
-    ) -> None:
-        display_prefix = unit_tag
-        if layer_idx is not None:
-            display_prefix = f"{display_prefix}layer_{layer_idx}"
-        if display_prefix:
-            display_prefix = f"[{display_prefix}] "
-
-        self.full_name = f"{display_prefix}{leaf_profile.full_name}"
-        self.current_full_module_path = f"{display_prefix}{leaf_profile.current_full_module_path}"
-        self.enable_recompute = leaf_profile.enable_recompute
-        self.recompute_status = leaf_profile.recompute_status
-        self.offload_inputs = leaf_profile.offload_inputs
-        self._input_mem_bytes = leaf_profile.input_mem_bytes
-        self.is_recompute_forward_finished = False
-        self.is_leaf_module = True
-
-        act_info = ActivationInfo(
-            activation_mem_cache=leaf_profile.activation_mem_cache,
-            fwd_peak_mem_no_cache=leaf_profile.fwd_peak_mem_no_cache,
-        )
-        act_info.bwd_peak_mem_no_cache = leaf_profile.bwd_peak_mem_no_cache
-        self._act_info = act_info
-
-    def get_act_info(self):
-        return self._act_info
-
-    def all_input_element_num(self):
-        return self._input_mem_bytes
-
-
-_LLM_CHUNK_PROFILE_CACHE: Dict[Tuple, Tuple[CachedChunkProfile, PeakPoint]] = {}
-_LLM_UNIT_RUNTIME_PROFILE_CACHE: Dict[Tuple, CachedUnitRuntimeProfile] = {}
-_LLM_UNIT_MODEL_PROFILE_CACHE: Dict[Tuple, CachedUnitModelProfile] = {}
-
-
-def get_effective_straggler_sample_count(
-    world_size: int,
-    num_per_node: int,
-    dp_size: int,
-    edp_size: int,
-) -> int:
-    """Estimate the number of independent machine-level straggler samples.
-
-    SimuMax assumes GPUs on the same node are performance-stable, while node-to-
-    node runtime can fluctuate. Under that assumption, the effective sample
-    count should be limited by:
-
-    - how many nodes are present
-    - how many dense-DP replicas are active
-    - how many expert-DP replicas are active
-
-    Using min(node_count, dp_size, edp_size) keeps single-node and small-scale
-    runs from exaggerating straggler inflation.
-    """
-
-    safe_num_per_node = max(1, int(num_per_node))
-    node_count = max(1, math.ceil(int(world_size) / safe_num_per_node))
-    return max(1, min(node_count, int(dp_size), int(edp_size)))
-
-
-def estimate_straggler_increase_ratio(worker_count: int) -> float:
-    """Empirical machine-level straggler inflation ratio.
-
-    The formula preserves the expected sqrt(log n) growth of the maximum over
-    many machines, while damping small-n behavior to match local simulations.
-    """
-
-    n = max(1, int(worker_count))
-    if n <= 1:
-        return 1.0
-    n_straggler = math.log2(n)
-    return 1.0 + n_straggler / (n_straggler + 1.0) * STRAGGLER_BASE_FACTOR * math.sqrt(n_straggler)
 
 class PerfBase(ABC):
     """
@@ -328,6 +129,9 @@ class PerfBase(ABC):
         system.sanity_check()
         self.system = system
 
+    def _warn_experimental_mtp_loss_split(self) -> None:
+        return
+
     @abstractmethod
     def search_max_micro_batch_size(self):
         pass
@@ -364,109 +168,41 @@ class PerfBase(ABC):
         )
 
         self._cross_sanity_check()
+        self._warn_experimental_mtp_loss_split()
         self.is_configured = True
 
+    def _network_group_widths(self):
+        strategy = self.strategy
+        return {
+            "tp_net": strategy.tp_size,
+            "cp_net": strategy.tp_size * strategy.cp_size,
+            "dp_net": strategy.tp_size * strategy.cp_size * strategy.dp_size,
+            "etp_net": strategy.etp_size,
+            "ep_net": strategy.etp_size * strategy.ep_size,
+            "edp_net": strategy.etp_size * strategy.ep_size * strategy.edp_size,
+        }
+
     def analysis_pcie_net(self, re_analysis):
-        def pcie_decision_helper(size):
-            if size <= 2:
-                return "intra_node_pcie_2x"
-            elif size <= 4:
-                return "intra_node_pcie_4x"
-            elif size <= 8:
-                return "intra_node_pcie_8x"
-            else:
-                return "inter_node"
-            
-        world_size = self.strategy.world_size
-        tp_size = self.strategy.tp_size
-        cp_size = self.strategy.cp_size
-        etp_size = self.strategy.etp_size
-        edp_size = self.strategy.edp_size
-        ep_size = self.strategy.ep_size
-        pp_size = self.strategy.pp_size
-        dp_size = self.strategy.dp_size
-        num_gpu_per_nodes = self.system.num_per_node    
-        # dense tp-cp-dp-pp
-        # moe etp-ep-edp-pp
-        # 1. analysis pp_net
-        if self.strategy.pp_net == "auto" or re_analysis:
-            self.strategy.pp_net = pcie_decision_helper(tp_size*dp_size*pp_size*cp_size)
-        
-        # 2. analysis ep_net 
-        if self.strategy.ep_net == "auto" or re_analysis:
-            self.strategy.ep_net = pcie_decision_helper(ep_size * etp_size)
-
-        # 3. analysis tp_net
-        if self.strategy.tp_net == "auto" or re_analysis:
-            self.strategy.tp_net = pcie_decision_helper(tp_size) 
-            
-        # 3. analysis cp_net
-        if self.strategy.cp_net == "auto" or re_analysis:
-            self.strategy.cp_net = pcie_decision_helper(tp_size*cp_size) 
-            
-        # 4. analysis etp_net
-        if self.strategy.etp_net == 'auto' or re_analysis:
-            self.strategy.etp_net = pcie_decision_helper(etp_size)
-
-        # 5. analysis dp_net
-        if self.strategy.dp_net == "auto" or re_analysis:
-            self.strategy.dp_net = pcie_decision_helper(tp_size*cp_size*dp_size)
-
-        # 6. analysis edp_net
-        if self.strategy.edp_net == "auto" or re_analysis:
-            self.strategy.edp_net = pcie_decision_helper(etp_size * ep_size * edp_size)
+        widths = self._network_group_widths()
+        widths["pp_net"] = self.strategy.world_size
+        for name, width in widths.items():
+            net = "inter_node"
+            for limit in (2, 4, 8):
+                if width <= limit:
+                    net = f"intra_node_pcie_{limit}x"
+                    break
+            self.strategy._resolve_network(name, net, re_analysis)
 
     def analysis_high_link_net(self, re_analysis):
-        world_size = self.strategy.world_size
-        tp_size = self.strategy.tp_size
-        cp_size = self.strategy.cp_size
-        etp_size = self.strategy.etp_size
-        edp_size = self.strategy.edp_size
-        ep_size = self.strategy.ep_size
-        pp_size = self.strategy.pp_size
-        dp_size = self.strategy.dp_size
-        num_gpu_per_nodes = self.system.num_per_node    
-        # dense tp-cp-dp-pp
-        # moe etp-ep-edp-pp
-        
-        # 1. analysis pp_net
-        pp_nodes_per_group = world_size // pp_size
-        if self.strategy.pp_net == "auto" or re_analysis:
-            if pp_nodes_per_group < num_gpu_per_nodes:
-                self.strategy.pp_net = "high_intra_node"
-            else:
-                self.strategy.pp_net = "inter_node"
-        
-        # 2. analysis ep_net 
-        if self.strategy.ep_net == "auto" or re_analysis:
-            condition = (ep_size*etp_size <= num_gpu_per_nodes) # When etp *ep exceeds the number of nodes, the communication bandwidth will be reduced, and the default communication between machines will be carried out.
-            self.strategy.ep_net = "high_intra_node" if condition else "inter_node"
+        num_per_node = self.system.num_per_node
+        for name, width in self._network_group_widths().items():
+            net = "high_intra_node" if width <= num_per_node else "inter_node"
+            self.strategy._resolve_network(name, net, re_analysis)
 
-        # 3. analysis tp_net
-        if self.strategy.tp_net == "auto" or re_analysis:
-            condition = (tp_size <= num_gpu_per_nodes)
-            self.strategy.tp_net = "high_intra_node" if condition else "inter_node"
-        
-        # 3. analysis cp_net
-        if self.strategy.cp_net == "auto" or re_analysis:
-            condition = (tp_size * cp_size <= num_gpu_per_nodes)
-            self.strategy.cp_net = "high_intra_node" if condition else "inter_node"
-            
-        # 4. analysis etp_net
-        if self.strategy.etp_net == 'auto' or re_analysis:
-            condition = etp_size <= num_gpu_per_nodes
-            self.strategy.etp_net = "high_intra_node" if condition else "inter_node"
+        pp_width = self.strategy.world_size // self.strategy.pp_size
+        net = "high_intra_node" if pp_width < num_per_node else "inter_node"
+        self.strategy._resolve_network("pp_net", net, re_analysis)
 
-        # 5. analysis dp_net
-        if self.strategy.dp_net == "auto" or re_analysis:
-            condition = (tp_size * cp_size * dp_size <= num_gpu_per_nodes)
-            self.strategy.dp_net = "high_intra_node" if condition else "inter_node"
-
-        # 6. analysis edp_net
-        if self.strategy.edp_net == "auto" or re_analysis:
-            condition = etp_size * ep_size * edp_size <= num_gpu_per_nodes
-            self.strategy.edp_net = "high_intra_node" if condition else "inter_node"
-        
     def analysis_net(self, re_analysis = False):
         if self.system.intra_with_pcie:
             self.analysis_pcie_net(re_analysis)
@@ -478,9 +214,11 @@ class PerfBase(ABC):
         print("Capture graph...")
         builder = SimuONNXGraphBuilder()
         builder.reset()
-        set_capture_graph_only(True)
-        self._run()
-        set_capture_graph_only(False)
+        try:
+            set_capture_graph_only(True)
+            self._run()
+        finally:
+            set_capture_graph_only(False)
         graph = builder.graph
         graph.export_json(os.path.join(save_path, 'model_graph.json'))
         print("Capture graph done.")
@@ -488,6 +226,7 @@ class PerfBase(ABC):
     
     def run_estimate(self, capture_graph = False, save_path='./'):
         assert self.is_configured, "should call configure() first"
+        validate_pp_schedule_support(self.strategy)
         self.model_config.maybe_pad_vocab_size(
             self.strategy.tp_size, log=getattr(self, "_search_verbose", True)
         )
@@ -495,9 +234,10 @@ class PerfBase(ABC):
         self.build()
         if capture_graph:
             self.graph = self.capture(save_path)
+            self.build()
 
         self._run()
-class PerfLLM(PerfBase):
+class PerfLLM(PerfMemoryAnalysisMixin, PerfRuntimeSummaryMixin, PerfPipelineLayoutMixin, PerfBase):
 
     """Performance model for LLM"""
 
@@ -506,6 +246,13 @@ class PerfLLM(PerfBase):
         self.model_chunk_dict = {}
         self.vpp_chunk_dict = {}
         self.vpp_stage_chunk_names = {}
+        self.pp_stage_chunk_names = {}
+        self.chunk_stage_ranks = {}
+        self.chunk_base_stage_key = {}
+        self.chunk_strategy_dict = {}
+        self.vpp_chunk_strategy_dict = {}
+        self.stage_layouts = []
+        self.pp_rank_vpp_chunk_names = {}
         self.path_debug_context = PathDebugContext()
         self.path_debug_context_last_stage = PathDebugContext()
         self.pp_state_peak_point = dict(
@@ -518,13 +265,32 @@ class PerfLLM(PerfBase):
         self._prepared_chunk_names = set()
         self._chunk_profile_model_key = None
         self._chunk_profile_system_key = None
+        self._offload_timing_cache = None
         # os.makedirs(TMP_PATH, exist_ok=True)
 
-    def _vp_size(self) -> int:
-        return max(1, int(self.strategy.interleaving_size))
+    @staticmethod
+    def _profile_path_debug_context(target_point=None):
+        return PathDebugContext(
+            point_datas={},
+            point_datas_with_recomp={},
+            target_point=list(target_point or []),
+            path_list=[],
+        )
 
-    def _vpp_chunk_name(self, stage_name: str, virtual_rank: int) -> str:
-        return f"{stage_name}_v{virtual_rank}"
+    def _run_model_forward_for_profile(
+        self,
+        model_chunk,
+        input_tensor,
+        *,
+        target_point=None,
+        context_attr: str = None,
+    ):
+        path_debug_context = self._profile_path_debug_context(target_point)
+        if context_attr is not None:
+            setattr(self, context_attr, path_debug_context)
+        with module_forward_call.bind_path_debug_context(path_debug_context):
+            return model_chunk(input_tensor)
+
 
     def __del__(self):
         # try:
@@ -551,6 +317,20 @@ class PerfLLM(PerfBase):
         Returns:
             int: The number of layers to be built for the current pipeline stage.
         """
+        layout_matrix = self._pipeline_layout_matrix()
+        if layout_matrix is not None:
+            stage_to_rank = {"first": 0, "last": config.pp_size - 1}
+            if parallel_stage == "middle":
+                pp_rank = 1
+            else:
+                pp_rank = stage_to_rank.get(parallel_stage)
+            if isinstance(parallel_stage, int):
+                pp_rank = parallel_stage
+            if pp_rank is None:
+                raise ValueError(f"cannot map parallel_stage={parallel_stage!r} to layout rank")
+            if virtual_pp_rank is None:
+                return sum(stage.count(LAYOUT_DECODER) for stage in layout_matrix[pp_rank])
+            return layout_matrix[pp_rank][virtual_pp_rank].count(LAYOUT_DECODER)
         if (
             config.num_layers_in_first_pipeline_stage is not None
             or config.num_layers_in_last_pipeline_stage is not None
@@ -680,6 +460,11 @@ class PerfLLM(PerfBase):
         self.strategy.sanity_check()
         self.model_chunk_dict:Dict[str, LLMModel] = {}
         self.vpp_chunk_dict = {}
+        self.pp_stage_chunk_names = {}
+        self.chunk_stage_ranks = {}
+        self.chunk_base_stage_key = {}
+        self.stage_layouts = []
+        self.pp_rank_vpp_chunk_names = {}
         self._prepared_chunk_names = set()
         self.vpp_stage_chunk_names = {
             FIRST_CHUNK: [],
@@ -694,15 +479,42 @@ class PerfLLM(PerfBase):
             dense_layers: int,
             preprocess: bool,
             postprocess: bool,
+            final_layernorm_process: bool,
+            mtp_layer_num: int,
+            mtp_layer_start: int,
+            mtp_process: bool,
+            loss_process: bool,
+            lm_loss_process: bool,
+            mtp_loss_process: bool,
+            mtp_input_factor: int,
+            mtp_embedding_process: bool,
+            mtp_external_embedding: bool,
+            mtp_owns_embedding_copy,
             specific_name: str,
+            strategy: StrategyConfig,
         ):
+            self.chunk_strategy_dict[chunk_name] = strategy
             if self._chunk_profile_cache_enabled():
                 chunk_profile, peak_point = self._get_cached_chunk_profile(
                     layer_num=layer_num,
                     dense_layers=dense_layers,
                     preprocess=preprocess,
                     postprocess=postprocess,
+                    final_layernorm_process=final_layernorm_process,
+                    mtp_layer_num=mtp_layer_num,
+                    mtp_layer_start=mtp_layer_start,
+                    mtp_process=mtp_process,
+                    loss_process=loss_process,
+                    lm_loss_process=lm_loss_process,
+                    mtp_loss_process=mtp_loss_process,
+                    mtp_input_factor=mtp_input_factor,
+                    mtp_embedding_process=mtp_embedding_process,
+                    mtp_external_embedding=mtp_external_embedding,
+                    mtp_owns_embedding_copy=mtp_owns_embedding_copy,
+                    mtp_use_dense=self._mtp_layer_uses_dense(),
                     specific_name=specific_name,
+                    strategy=strategy,
+                    chunk_name=chunk_name,
                 )
                 self.model_chunk_dict[chunk_name] = chunk_profile
                 self.pp_state_peak_point[chunk_name] = peak_point
@@ -717,138 +529,288 @@ class PerfLLM(PerfBase):
                 layer_num=layer_num,
                 preprocess=preprocess,
                 postprocess=postprocess,
+                final_layernorm_process=final_layernorm_process,
+                mtp_layer_num=mtp_layer_num,
+                mtp_layer_start=mtp_layer_start,
+                mtp_process=mtp_process,
+                loss_process=loss_process,
+                lm_loss_process=lm_loss_process,
+                mtp_loss_process=mtp_loss_process,
+                mtp_input_factor=mtp_input_factor,
+                mtp_embedding_process=mtp_embedding_process,
+                mtp_external_embedding=mtp_external_embedding,
+                mtp_owns_embedding_copy=mtp_owns_embedding_copy,
+                mtp_use_dense=self._mtp_layer_uses_dense(),
                 model_config=self.model_config,
-                strategy=self.strategy,
+                strategy=strategy,
                 system=self.system,
                 dense_layers=dense_layers,
                 specific_name=specific_name,
             )
 
-        # Build First Stage Model Chunk
-        # Only consider the even divide case fow now
-        # layer_num = self.model_config.layer_num // self.strategy.pp_size
-        remian_dense_layers=self.model_config.dense_layers
-        dense_layers_i = max(0, remian_dense_layers)
-        remian_dense_layers -= dense_layers_i
+        self.stage_layouts = self._build_physical_stage_layouts()
+        canonical_middle_signature = self._canonical_middle_signature(self.stage_layouts)
+        signature_to_chunk = {}
+        registered_chunks = set()
 
-        layer_num_first = self.get_num_layers_to_build(self.strategy, self.model_config, "first")
-        if self.strategy.pp_size > 1:
-            _register_chunk(
-                chunk_name=FIRST_CHUNK,
-                layer_num=layer_num_first,
-                preprocess=True,
-                postprocess=False,
-                dense_layers=dense_layers_i,
-                specific_name="GPTModel_first_pp_stage"
-            )
-        else:
-            _register_chunk(
-                chunk_name=FIRST_CHUNK,
-                layer_num=layer_num_first,
-                preprocess=True,
-                postprocess=True,
-                dense_layers=dense_layers_i,
-                specific_name="GPTModel_first_pp_stage",
-            )
-        first_stage_dense_layers = dense_layers_i
-        if self.strategy.pp_size > 2:
-            layer_num_middle = self.get_num_layers_to_build(self.strategy, self.model_config, "middle")
-            dense_layers_i = max(0, remian_dense_layers)
-            remian_dense_layers -= dense_layers_i*(self.strategy.pp_size-2)
-            _register_chunk(
-                chunk_name=MIDDLE_CHUNK,
-                layer_num=layer_num_middle,
-                preprocess=False,
-                postprocess=False,
-                dense_layers=dense_layers_i,
-                specific_name="GPTModel_middle_pp_stage"
-            )
-            middle_stage_dense_layers = dense_layers_i
-        else:
-            middle_stage_dense_layers = 0
+        def _specific_name(chunk_name: str, layout: StageLayout):
+            if chunk_name == FIRST_CHUNK:
+                return "GPTModel_first_pp_stage"
+            if chunk_name == MIDDLE_CHUNK:
+                return "GPTModel_middle_pp_stage"
+            if chunk_name == LAST_CHUNK:
+                return "GPTModel_last_pp_stage"
+            return f"GPTModel_pp_stage_{layout.pp_rank}"
 
-        # # Build Last Stage Model Chunk
-        if self.strategy.pp_size > 1:
-            layer_num_last = self.get_num_layers_to_build(self.strategy, self.model_config, "last")
-            dense_layers_i = max(0, remian_dense_layers)
-            _register_chunk(
-                chunk_name=LAST_CHUNK,
-                layer_num=layer_num_last,
-                preprocess=False,
-                postprocess=True,
-                dense_layers=dense_layers_i,
-                specific_name="GPTModel_last_pp_stage"
+        for layout in self.stage_layouts:
+            chunk_name = self._chunk_name_for_layout(
+                layout,
+                canonical_middle_signature,
+                signature_to_chunk,
             )
-            last_stage_dense_layers = dense_layers_i
-        else:
-            last_stage_dense_layers = 0
+            self.pp_stage_chunk_names[layout.pp_rank] = chunk_name
+            self.chunk_stage_ranks.setdefault(chunk_name, []).append(layout.pp_rank)
+            self.chunk_base_stage_key[chunk_name] = layout.stage_key
+            if chunk_name in registered_chunks:
+                continue
+            chunk_strategy = self._strategy_for_stage(
+                pp_rank=layout.pp_rank,
+                stage_key=layout.stage_key,
+                layer_num=layout.layer_num,
+                chunk_name=chunk_name,
+            )
+            _register_chunk(
+                chunk_name=chunk_name,
+                layer_num=layout.layer_num,
+                preprocess=layout.preprocess,
+                postprocess=layout.postprocess,
+                final_layernorm_process=layout.final_layernorm_process,
+                mtp_layer_num=layout.mtp_layer_num,
+                mtp_layer_start=layout.mtp_layer_start,
+                mtp_process=layout.mtp_process,
+                loss_process=layout.loss_process,
+                lm_loss_process=layout.lm_loss_process,
+                mtp_loss_process=layout.mtp_loss_process,
+                mtp_input_factor=layout.mtp_input_factor,
+                mtp_embedding_process=layout.mtp_embedding_process,
+                mtp_external_embedding=layout.mtp_external_embedding,
+                mtp_owns_embedding_copy=None,
+                dense_layers=layout.dense_layers,
+                specific_name=_specific_name(chunk_name, layout),
+                strategy=chunk_strategy,
+            )
+            registered_chunks.add(chunk_name)
 
         # Build virtual chunks for interleaving-aware timing (kept alongside physical chunks).
         vp_size = self._vp_size()
         if vp_size > 1:
-            def _build_stage_vpp(stage_key: str, stage_dense_layers: int, preprocess: bool, postprocess: bool):
-                if stage_key not in self.model_chunk_dict:
-                    return
-                stage_name = "first" if stage_key == FIRST_CHUNK else ("middle" if stage_key == MIDDLE_CHUNK else "last")
+            vpp_signature_to_chunk = {}
+            used_vpp_chunk_names = set()
+
+            def _unique_vpp_chunk_name(base_name: str, layout: StageLayout, virtual_rank: int):
+                if base_name not in used_vpp_chunk_names:
+                    return base_name
+                return f"{layout.stage_key}_pp{layout.pp_rank}_v{virtual_rank}"
+
+            def _build_stage_vpp(layout: StageLayout, chunk_name: str):
+                stage_name = self._stage_name_for_pp_rank(layout.pp_rank)
+                self.pp_rank_vpp_chunk_names.setdefault(layout.pp_rank, [])
                 for virtual_rank in range(vp_size):
                     layer_num_virtual = self.get_num_layers_to_build(
                         self.strategy,
                         self.model_config,
-                        stage_name,
+                        layout.pp_rank if self._pipeline_layout_matrix() is not None else stage_name,
                         virtual_pp_rank=virtual_rank,
                     )
-                    vpp_chunk_name = self._vpp_chunk_name(stage_key, virtual_rank)
-                    # Keep legacy dense-layer semantics: attach stage dense layers to the first virtual chunk.
-                    dense_layers_virtual = stage_dense_layers if virtual_rank == 0 else 0
+                    dense_layers_virtual = self._dense_layers_in_range(
+                        self._vpp_virtual_layer_start(layout.pp_rank, virtual_rank),
+                        layer_num_virtual,
+                        self.model_config.dense_layers,
+                    )
+                    layout_matrix = self._pipeline_layout_matrix()
+                    mtp_layer_num_virtual = (
+                        layout.virtual_mtp_layers[virtual_rank]
+                        if layout.virtual_mtp_layers
+                        else 0
+                    )
+                    mtp_process_virtual = mtp_layer_num_virtual > 0
+                    mtp_embedding_process_virtual = bool(
+                        layout_matrix is not None
+                        and LAYOUT_MTP_EMBEDDING in layout_matrix[layout.pp_rank][virtual_rank]
+                    )
+                    mtp_external_embedding_virtual = bool(
+                        mtp_process_virtual
+                        and layout_matrix is not None
+                        and any(
+                            LAYOUT_MTP_EMBEDDING in stage
+                            for row in layout_matrix for stage in row
+                        )
+                        and not mtp_embedding_process_virtual
+                    )
+                    lm_loss_process_virtual = (
+                        layout.lm_loss_process
+                        and (
+                            layout_matrix is None
+                            and virtual_rank == vp_size - 1
+                            or (
+                                layout_matrix is not None
+                                and LAYOUT_LOSS
+                                in layout_matrix[layout.pp_rank][virtual_rank]
+                            )
+                        )
+                    )
+                    mtp_loss_process_virtual = (
+                        layout.mtp_loss_process
+                        and (
+                            layout_matrix is None
+                            and virtual_rank == vp_size - 1
+                            or (
+                                layout_matrix is not None
+                                and (
+                                    LAYOUT_MTP_LOSS
+                                    in layout_matrix[layout.pp_rank][virtual_rank]
+                                    or (
+                                        LAYOUT_LOSS
+                                        in layout_matrix[layout.pp_rank][virtual_rank]
+                                        and not self._pipeline_layout_has_mtp_loss_split(
+                                            layout_matrix
+                                        )
+                                    )
+                                )
+                            )
+                        )
+                    )
+                    loss_process_virtual = lm_loss_process_virtual or mtp_loss_process_virtual
+                    preprocess_virtual = (
+                        layout.preprocess
+                        and (
+                            layout_matrix is None
+                            and virtual_rank == 0
+                            or (
+                                layout_matrix is not None
+                                and LAYOUT_EMBEDDING
+                                in layout_matrix[layout.pp_rank][virtual_rank]
+                            )
+                        )
+                    )
+                    final_layernorm_process_virtual = (
+                        layout.virtual_final_layernorm[virtual_rank]
+                        if layout.virtual_final_layernorm
+                        else loss_process_virtual
+                    )
+                    mtp_input_factor_virtual = (
+                        layout.mtp_input_factor
+                        if loss_process_virtual and not mtp_process_virtual
+                        else 1
+                    )
+                    if mtp_external_embedding_virtual:
+                        mtp_input_factor_virtual = 1 + int(
+                            self.model_config.mtp_num_layers or 0
+                        )
+                    vpp_strategy = self._strategy_for_stage(
+                        pp_rank=layout.pp_rank,
+                        stage_key=layout.stage_key,
+                        layer_num=layer_num_virtual,
+                        chunk_name=chunk_name,
+                        virtual_rank=virtual_rank,
+                    )
+                    base_vpp_chunk_name = self._vpp_chunk_name(chunk_name, virtual_rank)
+                    vpp_signature = (
+                        chunk_name,
+                        virtual_rank,
+                        layer_num_virtual,
+                        dense_layers_virtual,
+                        preprocess_virtual,
+                        loss_process_virtual,
+                        final_layernorm_process_virtual,
+                        layout.mtp_layer_start,
+                        mtp_layer_num_virtual,
+                        mtp_process_virtual,
+                        lm_loss_process_virtual,
+                        mtp_loss_process_virtual,
+                        mtp_input_factor_virtual,
+                        mtp_embedding_process_virtual,
+                        mtp_external_embedding_virtual,
+                        self._recompute_strategy_signature(vpp_strategy),
+                    )
+                    vpp_chunk_name = vpp_signature_to_chunk.get(vpp_signature)
+                    if vpp_chunk_name is None:
+                        vpp_chunk_name = _unique_vpp_chunk_name(
+                            base_vpp_chunk_name,
+                            layout,
+                            virtual_rank,
+                        )
+                        vpp_signature_to_chunk[vpp_signature] = vpp_chunk_name
+                        used_vpp_chunk_names.add(vpp_chunk_name)
+
+                    self.pp_rank_vpp_chunk_names[layout.pp_rank].append(vpp_chunk_name)
+                    stage_vpp_chunks = self.vpp_stage_chunk_names.setdefault(chunk_name, [])
+                    if vpp_chunk_name not in stage_vpp_chunks:
+                        stage_vpp_chunks.append(vpp_chunk_name)
+                    self.chunk_base_stage_key[vpp_chunk_name] = layout.stage_key
+                    if vpp_chunk_name in self.vpp_chunk_dict:
+                        continue
+                    self.vpp_chunk_strategy_dict[vpp_chunk_name] = vpp_strategy
                     vpp_chunk = LLMModel(
                         layer_num=layer_num_virtual,
-                        preprocess=(preprocess and virtual_rank == 0),
-                        postprocess=(postprocess and virtual_rank == vp_size - 1),
+                        preprocess=preprocess_virtual,
+                        postprocess=loss_process_virtual,
+                        final_layernorm_process=final_layernorm_process_virtual,
+                        mtp_layer_num=mtp_layer_num_virtual,
+                        mtp_layer_start=layout.mtp_layer_start,
+                        mtp_process=mtp_process_virtual,
+                        loss_process=loss_process_virtual,
+                        lm_loss_process=lm_loss_process_virtual,
+                        mtp_loss_process=mtp_loss_process_virtual,
+                        mtp_input_factor=mtp_input_factor_virtual,
+                        mtp_embedding_process=mtp_embedding_process_virtual,
+                        mtp_external_embedding=mtp_external_embedding_virtual,
+                        mtp_owns_embedding_copy=(
+                            layout.pp_rank != 0
+                            if mtp_embedding_process_virtual else None
+                        ),
+                        mtp_use_dense=self._mtp_layer_uses_dense(),
                         model_config=self.model_config,
-                        strategy=self.strategy,
+                        strategy=vpp_strategy,
                         system=self.system,
                         dense_layers=dense_layers_virtual,
                         specific_name=f"{vpp_chunk_name}_model",
                     )
                     self.vpp_chunk_dict[vpp_chunk_name] = vpp_chunk
-                    self.vpp_stage_chunk_names[stage_key].append(vpp_chunk_name)
 
-            _build_stage_vpp(
-                FIRST_CHUNK,
-                first_stage_dense_layers,
-                preprocess=True,
-                postprocess=(self.strategy.pp_size == 1),
-            )
-            if self.strategy.pp_size > 2:
-                _build_stage_vpp(
-                    MIDDLE_CHUNK,
-                    middle_stage_dense_layers,
-                    preprocess=False,
-                    postprocess=False,
-                )
-            if self.strategy.pp_size > 1:
-                _build_stage_vpp(
-                    LAST_CHUNK,
-                    last_stage_dense_layers,
-                    preprocess=False,
-                    postprocess=True,
-                )
+            for layout in self.stage_layouts:
+                chunk_name = self.pp_stage_chunk_names[layout.pp_rank]
+                _build_stage_vpp(layout, chunk_name)
 
     def _chunk_profile_cache_enabled(self) -> bool:
         return self.enable_chunk_profile_cache and self._vp_size() == 1
 
     def _search_unit_profile_cache_enabled(self) -> bool:
-        return self.enable_search_unit_profile_cache and self._vp_size() == 1
+        if self.strategy.tensor_stats_hidden_states:
+            return False
+        if int(getattr(self.model_config, "mtp_num_layers", 0) or 0) > 0:
+            return False
+        if getattr(self.strategy, "pipeline_model_parallel_layout", None):
+            return False
+        if getattr(self.strategy, "enable_offload_module_overlap", False):
+            return False
+        return (
+            self.enable_search_unit_profile_cache
+            and self._vp_size() == 1
+            and not self._has_stage_recompute_overrides()
+        )
 
     def _search_unit_fast_path_enabled_for_chunk(self, *, layer_num: int) -> bool:
+        if (self.strategy.wgrad_delay_enabled() or self.strategy.pp_overlap_wgrad
+                or self.strategy.overlap_moe_expert_parallel_comm):
+            # Unit-summed profiles do not carry individual W shapes or EP descriptors.
+            # Fall back to the complete chunk profile (which stores pure specs).
+            return False
         if not self._search_unit_profile_cache_enabled():
             return False
-        if (
-            layer_num > 0
-            and self.strategy.enable_recompute
-            and self.strategy.recompute_granularity == "full_block"
-            and self.strategy.recompute_layer_num > 0
-        ):
+        if self.strategy.is_megatron_full_recompute:
+            # Full-recompute regions can span layers; single-layer units cannot
+            # describe their boundaries. Selective regions remain unit-local.
             return False
         return True
 
@@ -878,15 +840,40 @@ class PerfLLM(PerfBase):
         dense_layers: int,
         preprocess: bool,
         postprocess: bool,
+        final_layernorm_process: bool = None,
+        mtp_layer_num: int = 0,
+        mtp_layer_start: int = None,
+        mtp_process: bool = False,
+        loss_process: bool = False,
+        lm_loss_process: bool = False,
+        mtp_loss_process: bool = False,
+        mtp_input_factor: int = 1,
+        mtp_embedding_process: bool = False,
+        mtp_external_embedding: bool = False,
+        mtp_owns_embedding_copy=None,
+        mtp_use_dense: bool = None,
+        strategy: StrategyConfig = None,
     ):
         local_key = (
             layer_num,
             dense_layers,
             preprocess,
             postprocess,
+            final_layernorm_process,
+            mtp_layer_num,
+            mtp_layer_start,
+            mtp_process,
+            loss_process,
+            lm_loss_process,
+            mtp_loss_process,
+            mtp_input_factor,
+            mtp_embedding_process,
+            mtp_external_embedding,
+            mtp_owns_embedding_copy,
+            mtp_use_dense,
         )
         return (
-            self._search_cache_strategy_projection(),
+            self._search_cache_strategy_projection(strategy),
             self._chunk_profile_model_key,
             self._chunk_profile_system_key,
             local_key,
@@ -909,33 +896,29 @@ class PerfLLM(PerfBase):
             unit_kind,
         )
 
-    def _build_chunk_input_info(self, preprocess: bool):
+    def _build_chunk_input_tensor(
+        self,
+        preprocess: bool,
+        input_sequence_factor: int = 1,
+    ):
         if preprocess:
-            return InputOutputInfo(
-                tensors=[
-                    TensorSize(
-                        shape=(
-                            self.strategy.micro_batch_size,
-                            self.strategy.seq_len // self.strategy.cp_size,
-                        )
-                    )
-                ]
+            return TensorSize(
+                shape=(
+                    self.strategy.micro_batch_size,
+                    self.strategy.seq_len // self.strategy.cp_size,
+                )
             )
         seq_len = (
             self.strategy.seq_len // self.strategy.tp_size
             if self.strategy.enable_sequence_parallel
             else self.strategy.seq_len
         )
-        return InputOutputInfo(
-            tensors=[
-                TensorSize(
-                    shape=(
-                        self.strategy.micro_batch_size,
-                        seq_len // self.strategy.cp_size,
-                        self.model_config.hidden_size,
-                    )
-                )
-            ]
+        return TensorSize(
+            shape=(
+                self.strategy.micro_batch_size,
+                seq_len // self.strategy.cp_size * max(1, input_sequence_factor),
+                self.model_config.hidden_size,
+            )
         )
 
     def _empty_gemm_cost_info(self):
@@ -1046,17 +1029,9 @@ class PerfLLM(PerfBase):
     def _build_search_unit_profiles(self, unit_kind: str, layer_idx: int | None = None):
         local_strategy = self._search_unit_local_strategy(layer_idx)
         model_chunk = self._build_search_unit_model_chunk(unit_kind, strategy=local_strategy)
-        input_info = self._build_chunk_input_info(unit_kind == "preprocess")
-        _ = model_chunk(
-            input_info,
-            PathDebugContext(
-                point_datas={},
-                point_datas_with_recomp={},
-                target_point=[],
-                path_list=[],
-            ),
-        )
-        _ = model_chunk.compute_activations()
+        input_tensor = self._build_chunk_input_tensor(unit_kind == "preprocess")
+        self._run_model_forward_for_profile(model_chunk, input_tensor)
+        _ = compute_model_activations(model_chunk)
         return (
             CachedUnitRuntimeProfile.from_model_chunk(model_chunk),
             CachedUnitModelProfile.from_model_chunk(model_chunk),
@@ -1080,152 +1055,35 @@ class PerfLLM(PerfBase):
         leaf_profiles: Tuple[CachedLeafActivationProfile, ...],
         layer_idx: int | None,
     ):
-        return [
-            _SearchLeafState(
-                leaf_profile,
-                layer_idx=layer_idx,
-                unit_tag=unit_kind,
-            )
-            for leaf_profile in leaf_profiles
+        states = [
+            _SearchLeafState(profile, layer_idx=layer_idx, unit_tag=unit_kind)
+            for profile in leaf_profiles
         ]
-
-    def _normalize_search_leaf_recompute_states(self, leaf_states):
-        prev_recompute_leaf = None
-        in_recompute_segment = False
-        for leaf in leaf_states:
-            if leaf.enable_recompute:
-                leaf.recompute_status = RecomputeStatus.MIDDLE
-                if not in_recompute_segment:
-                    leaf.recompute_status = RecomputeStatus.FIRST
-                    in_recompute_segment = True
-                prev_recompute_leaf = leaf
-                continue
-
-            if in_recompute_segment and prev_recompute_leaf is not None:
-                prev_recompute_leaf.recompute_status = RecomputeStatus.LAST
-            in_recompute_segment = False
-            prev_recompute_leaf = None
-            leaf.recompute_status = RecomputeStatus.NO_RECOMPUTE
-
-        if in_recompute_segment and prev_recompute_leaf is not None:
-            prev_recompute_leaf.recompute_status = RecomputeStatus.LAST
+        for state, profile in zip(states, leaf_profiles):
+            state.megatron_discard_recompute_regions = [
+                _SearchRecomputeRegion(tuple(
+                    states[replay_leaf.leaf_index]
+                    for replay_leaf in region
+                ))
+                for region in profile.discard_regions
+            ]
+        return states
 
     def _compute_peak_point_from_search_leaf_states(self, leaf_states):
-        def _comp_fwd(enable_recompute, nodes, global_cache_mem, peak_point, stage="forward"):
-            for node in nodes:
-                act_info = node.get_act_info()
-                cur_peak_mem = global_cache_mem + act_info.fwd_peak_mem_no_cache
-                peak_point.update_peak(
-                    f"{node.full_name}: {node.current_full_module_path}",
-                    cur_peak_mem,
-                    stage,
-                )
-                if enable_recompute and node.enable_recompute:
-                    if stage == "recompute_forward" and node.recompute_status != "first":
-                        act_info.cache_for_bwd_mem = act_info.activation_mem_cache
-                        global_cache_mem += act_info.cache_for_bwd_mem
-                    elif stage == "forward" and node.recompute_status == "first":
-                        act_info.cache_for_bwd_mem = (
-                            node.all_input_element_num() if not node.offload_inputs else 0
-                        )
-                        global_cache_mem += act_info.cache_for_bwd_mem
-                else:
-                    act_info.cache_for_bwd_mem = act_info.activation_mem_cache
-                    global_cache_mem += act_info.cache_for_bwd_mem
-
-            if nodes:
-                last_node = nodes[-1]
-                peak_point.update_peak(
-                    f"{last_node.full_name}: {last_node.current_full_module_path}",
-                    global_cache_mem,
-                    stage,
-                )
-            if stage == "forward":
-                peak_point.set_forward_mem_cache(global_cache_mem)
-            return global_cache_mem
-
-        def _comp_bwd_only(nodes, global_cache_mem, peak_point, stage="backward"):
-            for node in nodes[::-1]:
-                act_info = node.get_act_info()
-                cur_peak_mem = global_cache_mem + act_info.bwd_peak_mem_no_cache
-                peak_point.update_peak(
-                    f"{node.full_name}: {node.current_full_module_path}",
-                    cur_peak_mem,
-                    stage,
-                )
-                global_cache_mem -= act_info.cache_for_bwd_mem
-                act_info.cache_for_bwd_mem = 0
-            return global_cache_mem
-
+        # Use the canonical lifecycle rules, including explicit checkpoint
+        # boundaries, effective saved inputs and discard-region replay triggers.
+        model = _SearchActivationModel(leaf_states)
         peak_point = PeakPoint()
-        enable_recompute = self.strategy.enable_recompute
-        global_cache_mem = _comp_fwd(enable_recompute, leaf_states, 0, peak_point, "forward")
-
-        wait_recompute_nodes = []
-        i = len(leaf_states) - 1
-        prepare_recompute_ready = False
-        while i >= 0:
-            node = leaf_states[i]
-            if (
-                enable_recompute
-                and node.enable_recompute
-                and not node.is_recompute_forward_finished
-                and not prepare_recompute_ready
-            ):
-                wait_recompute_nodes.append(node)
-                if node.recompute_status == "first":
-                    prepare_recompute_ready = True
-                i -= 1
-            elif len(wait_recompute_nodes) > 0:
-                wait_recompute_nodes = wait_recompute_nodes[::-1]
-                global_cache_mem = _comp_fwd(
-                    enable_recompute,
-                    wait_recompute_nodes,
-                    global_cache_mem,
-                    peak_point,
-                    "recompute_forward",
-                )
-                global_cache_mem = _comp_bwd_only(
-                    wait_recompute_nodes,
-                    global_cache_mem,
-                    peak_point,
-                    "recompute_backward",
-                )
-                for wait_node in wait_recompute_nodes:
-                    wait_node.is_recompute_forward_finished = True
-                wait_recompute_nodes = []
-                prepare_recompute_ready = False
-            else:
-                act_info = node.get_act_info()
-                cur_peak_mem = global_cache_mem + act_info.bwd_peak_mem_no_cache
-                peak_point.update_peak(
-                    f"{node.full_name}: {node.current_full_module_path}",
-                    cur_peak_mem,
-                    "backward",
-                )
-                global_cache_mem -= act_info.cache_for_bwd_mem
-                act_info.cache_for_bwd_mem = 0
-                i -= 1
-
-        if len(wait_recompute_nodes) > 0:
-            wait_recompute_nodes = wait_recompute_nodes[::-1]
-            global_cache_mem = _comp_fwd(
-                enable_recompute,
-                wait_recompute_nodes,
-                global_cache_mem,
-                peak_point,
-                "recompute_forward",
-            )
-            global_cache_mem = _comp_bwd_only(
-                wait_recompute_nodes,
-                global_cache_mem,
-                peak_point,
-                "recompute_backward",
-            )
-
-        assert global_cache_mem == 0, (
-            f"search unit-profile activation assembly should end with zero cache, got {global_cache_mem}"
+        cache_mem = comp_fwd_activations(
+            model, self.strategy.enable_recompute, leaf_states, 0, peak_point,
         )
+        cache_mem = comp_bwd_activations(
+            model, self.strategy.enable_recompute, cache_mem, peak_point,
+        )
+        assert cache_mem == 0, (
+            f"search unit-profile activation assembly should end with zero cache, got {cache_mem}"
+        )
+        assert all(leaf.get_act_info().cache_for_bwd_mem == 0 for leaf in leaf_states)
         return peak_point
 
     def _prepare_chunk_profile_from_search_units(
@@ -1245,7 +1103,7 @@ class PerfLLM(PerfBase):
 
         def _accumulate_unit(unit_kind: str, layer_idx: int | None = None):
             nonlocal model_info, compute_info, cost_info, all_gemm_cost_info, leaf_states, main_grad_element_size
-            runtime_profile, model_profile = self._get_cached_search_unit_profile(unit_kind)
+            runtime_profile, model_profile = self._get_cached_search_unit_profile(unit_kind, layer_idx=layer_idx)
             model_info = (
                 deepcopy(model_profile.model_info)
                 if model_info is None
@@ -1287,7 +1145,6 @@ class PerfLLM(PerfBase):
         if postprocess:
             _accumulate_unit("postprocess")
 
-        self._normalize_search_leaf_recompute_states(leaf_states)
         peak_point = self._compute_peak_point_from_search_leaf_states(leaf_states)
         return (
             CachedChunkProfile(
@@ -1308,8 +1165,23 @@ class PerfLLM(PerfBase):
         dense_layers: int,
         preprocess: bool,
         postprocess: bool,
-        specific_name: str,
+        final_layernorm_process: bool = None,
+        mtp_layer_num: int = 0,
+        mtp_layer_start: int = None,
+        mtp_process: bool = False,
+        loss_process: bool = False,
+        lm_loss_process: bool = False,
+        mtp_loss_process: bool = False,
+        mtp_input_factor: int = 1,
+        mtp_embedding_process: bool = False,
+        mtp_external_embedding: bool = False,
+        mtp_owns_embedding_copy=None,
+        mtp_use_dense: bool = None,
+        specific_name: str = None,
+        strategy: StrategyConfig = None,
+        chunk_name: str = None,
     ):
+        strategy = strategy or self.strategy
         previous_missing_efficiency = deepcopy(getattr(self.system, "miss_efficiency", {}))
         if self._search_unit_fast_path_enabled_for_chunk(layer_num=layer_num):
             chunk_profile, peak_point = self._prepare_chunk_profile_from_search_units(
@@ -1328,28 +1200,53 @@ class PerfLLM(PerfBase):
             layer_num=layer_num,
             preprocess=preprocess,
             postprocess=postprocess,
+            final_layernorm_process=final_layernorm_process,
+            mtp_layer_num=mtp_layer_num,
+            mtp_layer_start=mtp_layer_start,
+            mtp_process=mtp_process,
+            loss_process=loss_process,
+            lm_loss_process=lm_loss_process,
+            mtp_loss_process=mtp_loss_process,
+            mtp_input_factor=mtp_input_factor,
+            mtp_embedding_process=mtp_embedding_process,
+            mtp_external_embedding=mtp_external_embedding,
+            mtp_owns_embedding_copy=mtp_owns_embedding_copy,
+            mtp_use_dense=mtp_use_dense,
             model_config=self.model_config,
-            strategy=self.strategy,
+            strategy=strategy,
             system=self.system,
             dense_layers=dense_layers,
             specific_name=specific_name,
         )
-        input_info = self._build_chunk_input_info(preprocess)
-        _ = model_chunk(
-            input_info,
-            PathDebugContext(
-                point_datas={},
-                point_datas_with_recomp={},
-                target_point=[],
-                path_list=[],
-            ),
+        input_tensor = self._build_chunk_input_tensor(
+            preprocess,
+            input_sequence_factor=mtp_input_factor,
         )
-        peak_point = model_chunk.compute_activations()
+        self._run_model_forward_for_profile(model_chunk, input_tensor)
+        peak_point = compute_model_activations(model_chunk)
         miss_efficiency = self._diff_missing_efficiency(
             getattr(self.system, "miss_efficiency", {}),
             previous_missing_efficiency,
         )
-        return CachedChunkProfile.from_model_chunk(model_chunk, miss_efficiency=miss_efficiency), peak_point
+        profile = CachedChunkProfile.from_model_chunk(
+            model_chunk, miss_efficiency=miss_efficiency,
+        )
+        profile.offload_timing_enabled = bool(strategy.enable_offload_timing_modeling)
+        if strategy.enable_module_overlap:
+            profile.forward_runtime_stream_summary = (
+                self._collect_forward_runtime_stream_summary(model_chunk)
+            )
+        if strategy.enable_offload_timing_modeling:
+            if strategy.offload_deepep_no_overlap:
+                from simumax.core.musa_offload_perf import replay_local_offload_timing
+                ranks = self.chunk_stage_ranks[chunk_name]
+                profile.offload_timing_summary = replay_local_offload_timing(
+                    model_chunk, pp_rank=min(ranks),
+                )
+            else:
+                profile.offload_groups = self._collect_offload_timing_groups(model_chunk)
+                profile.offload_backward_points = self._backward_replay_points(model_chunk)
+        return profile, peak_point
 
     def _get_cached_chunk_profile(
         self,
@@ -1358,14 +1255,65 @@ class PerfLLM(PerfBase):
         dense_layers: int,
         preprocess: bool,
         postprocess: bool,
-        specific_name: str,
+        final_layernorm_process: bool = None,
+        mtp_layer_num: int = 0,
+        mtp_layer_start: int = None,
+        mtp_process: bool = False,
+        loss_process: bool = False,
+        lm_loss_process: bool = False,
+        mtp_loss_process: bool = False,
+        mtp_input_factor: int = 1,
+        mtp_embedding_process: bool = False,
+        mtp_external_embedding: bool = False,
+        mtp_owns_embedding_copy=None,
+        mtp_use_dense: bool = None,
+        specific_name: str = None,
+        strategy: StrategyConfig = None,
+        chunk_name: str = None,
     ):
+        local_strategy = strategy or self.strategy
+        key_strategy = local_strategy
+        if (
+            local_strategy.enable_offload_timing_modeling
+            and local_strategy.megatron_recompute
+            and local_strategy.recompute_granularity == "selective_recompute"
+            and layer_num > 0
+            and not int(getattr(self.model_config, "mtp_num_layers", 0) or 0)
+        ):
+            # A selective region is local to this chunk. A global limit beyond
+            # its last layer describes the same fully recomputed chunk.
+            key_strategy = deepcopy(local_strategy)
+            key_strategy.recompute_layer_num = min(
+                local_strategy.recompute_layer_num, layer_num,
+            )
         cache_key = self._chunk_profile_cache_key(
             layer_num=layer_num,
             dense_layers=dense_layers,
             preprocess=preprocess,
             postprocess=postprocess,
+            final_layernorm_process=final_layernorm_process,
+            mtp_layer_num=mtp_layer_num,
+            mtp_layer_start=mtp_layer_start,
+            mtp_process=mtp_process,
+            loss_process=loss_process,
+            lm_loss_process=lm_loss_process,
+            mtp_loss_process=mtp_loss_process,
+            mtp_input_factor=mtp_input_factor,
+            mtp_embedding_process=mtp_embedding_process,
+            mtp_external_embedding=mtp_external_embedding,
+            mtp_owns_embedding_copy=mtp_owns_embedding_copy,
+            mtp_use_dense=mtp_use_dense,
+            strategy=key_strategy,
         )
+        if local_strategy.enable_offload_timing_modeling:
+            # Standard timing is assembled from pure-data groups per candidate.
+            # MUSA replay also depends on physical rank and the sampled schedule.
+            cache_key += ("offload-runtime-v1", specific_name)
+            if local_strategy.offload_deepep_no_overlap:
+                cache_key += (
+                    local_strategy.pp_size, local_strategy.micro_batch_num,
+                    local_strategy.world_size, min(self.chunk_stage_ranks[chunk_name]),
+                )
         cached = _LLM_CHUNK_PROFILE_CACHE.get(cache_key)
         if cached is None:
             cached = self._prepare_chunk_profile(
@@ -1373,7 +1321,21 @@ class PerfLLM(PerfBase):
                 dense_layers=dense_layers,
                 preprocess=preprocess,
                 postprocess=postprocess,
+                final_layernorm_process=final_layernorm_process,
+                mtp_layer_num=mtp_layer_num,
+                mtp_layer_start=mtp_layer_start,
+                mtp_process=mtp_process,
+                loss_process=loss_process,
+                lm_loss_process=lm_loss_process,
+                mtp_loss_process=mtp_loss_process,
+                mtp_input_factor=mtp_input_factor,
+                mtp_embedding_process=mtp_embedding_process,
+                mtp_external_embedding=mtp_external_embedding,
+                mtp_owns_embedding_copy=mtp_owns_embedding_copy,
+                mtp_use_dense=mtp_use_dense,
                 specific_name=specific_name,
+                strategy=strategy,
+                chunk_name=chunk_name,
             )
             _LLM_CHUNK_PROFILE_CACHE[cache_key] = cached
         return cached
@@ -1467,509 +1429,105 @@ class PerfLLM(PerfBase):
         # TODO: support uneven divide && interleaving
         bubble_time = fwd_bwd_time * (self.strategy.pp_size - 1)
         return bubble_time
-    def _compute_optim_time(self, model_name):
-        # we use the chunk weight accessed time as the optim time
-        result = {"optim_time": 0, "optim_exposed_time": 0}
-        model_info = self.model_chunk_dict[model_name].get_model_info()
-        state_weight_bytes = model_info.all_state_bytes
-
-        use_megatron = True
-        if use_megatron:
-            # refer to megatron-lm, TODO(sherry): support fp8
-            zero_grad_buffer_time = self.system.compute_mem_access_time('default', model_info.all_grad_bytes)
-
-            l2_norm_before_reduce_time = self.system.compute_mem_access_time('default', model_info.all_grad_bytes) # read grads
-            mul_before_reduce_time = self.system.compute_mem_access_time('default', 2 * model_info.all_grad_bytes) if self.strategy.dp_size * self.strategy.cp_size > 1 else 0# read grads and write grads
-
-            grads_chunk_after_reduce_time = state_weight_bytes / 6 if self.strategy.grad_reduce_in_bf16 else state_weight_bytes / 3
-            weight_bytes = state_weight_bytes / 3 
-            l2_norm_after_reduce_time = self.system.compute_mem_access_time('default', grads_chunk_after_reduce_time) # read grads chunk
-            grads_clip_after_reduce_time = self.system.compute_mem_access_time('default', 2 * grads_chunk_after_reduce_time) # read and write grad_chunk, when l2 norm is scaler
-
-            adam_time = self.system.compute_mem_access_time('default',
-                grads_chunk_after_reduce_time + 3 * state_weight_bytes # read and write m/w/v, read grad_chunk
-            )
-            copy_main_params_to_model_params_time = self.system.compute_mem_access_time('default', weight_bytes + 0.5 * weight_bytes) # fp32 -> bf16
-
-            result['zero_grad_buffer_time'] = zero_grad_buffer_time
-            result['l2_norm_before_reduce_time'] = l2_norm_before_reduce_time
-            result['mul_before_reduce_time'] = mul_before_reduce_time
-            result['l2_norm_after_reduce_time'] = l2_norm_after_reduce_time
-            result['grads_clip_after_reduce_time'] = grads_clip_after_reduce_time
-            result['adam_time'] = adam_time
-            result['copy_main_params_to_model_params_time'] = copy_main_params_to_model_params_time
-            optim_time = sum(result.values())
-            result['optim_time'] = optim_time
-            result['optim_exposed_time'] = optim_time
-            return result
-        else:
-            chunk_weight_accessed_time = 3 * state_weight_bytes # why 3倍?
-            optim_time = self.system.compute_mem_access_time(chunk_weight_accessed_time)
-            optim_exposed_time = adam_time  # no overlap for now
-            result["optim_time"] = adam_time
-            result["optim_exposed_time"] = optim_exposed_time 
-            return result
-
-    def _compute_dp_time(self, model_name):
-        # TODO: support overlap
-        use_megatron = True
-
-        def grad_bytes_to_param_bytes(grad_bytes):
-            grad_numel = grad_bytes / self.model_chunk_dict[model_name].main_grad_element_size
-            return grad_numel * self.dtype_to_element_size[self.strategy.dtype]
-    
-        def compute_dp_helper(
-            rs_comm_size,
-            gather_comm_size,
-            dp_net,
-            group_size,
-            dp_group,
-        ):
-            result = {"dp_comm_time": 0, "dp_comm_exposed_time": 0}
-            dp_comm_time = 0
-            # `group_size` is the actual collective size for this communication
-            # family. Keep bucket sizing local to that family instead of mixing
-            # in global `cp_size` again.
-            bucket_size = max(40000000, 1000000 * group_size) * 4
-
-            num_reduce_bucket = (rs_comm_size - 1) // bucket_size + 1  
-            num_gather_bucket = (gather_comm_size - 1) // bucket_size + 1
-            if self.model_config.model_type == "moe" and use_megatron:
-                num_gather_bucket *= 2 
-            details = {}
-            if self.strategy.zero_state >= 1:
-                reduce_scatter_time = num_reduce_bucket * self.system.compute_net_op_time(
-                    "reduce_scatter",
-                    bucket_size,
-                    comm_num=group_size,
-                    net=dp_net,
-                    comm_stage=dp_group, 
-                    strategy=self.strategy
-                )
-                all_gather_time = num_gather_bucket * self.system.compute_net_op_time(
-                    "all_gather", 
-                    bucket_size, 
-                    comm_num=group_size, 
-                    net=dp_net,
-                    comm_stage=dp_group,
-                    strategy=self.strategy
-                )
-                dp_comm_time += all_gather_time + reduce_scatter_time
-                details['reduce_scatter_time'] = reduce_scatter_time
-                details['all_gather_time'] = all_gather_time
-            else:
-                dp_comm_time += num_reduce_bucket * self.system.compute_net_op_time(
-                    "all_reduce", 
-                    bucket_size, 
-                    comm_num=group_size, 
-                    net=dp_net,
-                    comm_stage=dp_group,
-                    strategy=self.strategy
-                )
-
-            dp_comm_exposed_time = dp_comm_time  # no overlap for now
-            result['dp_comm_rs_size'] = rs_comm_size if group_size > 1 else 0
-            result['dp_comm_ag_size'] = gather_comm_size if group_size > 1 else 0
-            result['dp_comm_num_gather'] = 2 if self.model_config.model_type == "moe" and use_megatron else 1
-            result["dp_comm_time"] = dp_comm_time
-            result["dp_comm_exposed_time"] = dp_comm_exposed_time
-            if details:
-                result['details'] = details
-            return result
-        
-        model_info = self.model_chunk_dict[model_name].get_model_info()
-
-        # dense
-        rs_comm_size = model_info.dense_grad_bytes
-        gather_comm_size = grad_bytes_to_param_bytes(model_info.dense_grad_bytes)
-        
-        # moe
-        moe_rs_comm_size = model_info.moe_grad_bytes
-        moe_gather_comm_size = grad_bytes_to_param_bytes(model_info.moe_grad_bytes)
-
-        dense_dp_result = compute_dp_helper(rs_comm_size, gather_comm_size, self.strategy.dp_net, self.strategy.dp_size*self.strategy.cp_size, dp_group="dp_cp")
-        moe_dp_result = compute_dp_helper(moe_rs_comm_size, moe_gather_comm_size, self.strategy.edp_net, self.strategy.edp_size, dp_group="edp")
-        all_result = {
-            'dp_comm_exposed_time': dense_dp_result['dp_comm_exposed_time'] + moe_dp_result['dp_comm_exposed_time'],
-            'dense': dense_dp_result,
-            'moe': moe_dp_result,
-        }
-        return all_result
-
-    def _analysis_mem_impl(
-        self,
-        micro_batch_num,
-        model_name=FIRST_CHUNK,
-    ):
-        result = {}
-        model_info = self.model_chunk_dict[model_name].get_model_info()
-
-        #-------------------------- 0. set base info --------------------------
-        result["micro_batch_num"] = self.strategy.micro_batch_num
-        result["micro_batch_size"] = self.strategy.micro_batch_size
-        result["cached_micro_batch_num"] = micro_batch_num -1
-        result['parallel_config'] = {
-            'parallelism': self.strategy.parallelism,
-            'fp8': self.strategy.fp8,
-            'recompute_status':{
-                'layer_num': self.model_config.layer_num,
-                'actual_layer_num': self.model_chunk_dict['first_stage_chunk'].layer_num,
-                'recompute_layer': self.strategy.recompute_layer_num,
-                'recompute_recompute_granularity': self.strategy.recompute_granularity,
-            }
-        }
-
-        #-------------------------- 1. compute model mem --------------------------
-        dense_model_mem = dict(
-            all_mem = model_info.dense_weight_bytes + model_info.dense_grad_bytes + model_info.dense_state_bytes,
-            detail = dict(
-                weight_bytes = model_info.dense_weight_bytes,
-                grad_bytes = model_info.dense_grad_bytes,
-                state_bytes = model_info.dense_state_bytes
-            )
-        )
-        moe_model_mem = dict(
-            all_mem = model_info.moe_weight_bytes + model_info.moe_grad_bytes + model_info.moe_state_bytes,
-            detail = dict(
-                weight_bytes = model_info.moe_weight_bytes,
-                grad_bytes = model_info.moe_grad_bytes,
-                state_bytes = model_info.moe_state_bytes
-            )
-        )
-        te_dummy_wgrad_model_mem = dict(
-            all_mem=model_info.te_dummy_wgrad_bytes,
-            detail=dict(
-                dummy_wgrad_bytes=model_info.te_dummy_wgrad_bytes,
-                shape_count=len(model_info.te_dummy_wgrad_shapes),
-                shapes=sorted(model_info.te_dummy_wgrad_shapes),
-            ),
-        )
-        result["model_mem"] = (
-            dense_model_mem['all_mem']
-            + moe_model_mem['all_mem']
-            + te_dummy_wgrad_model_mem["all_mem"]
-        )
-        result["model_mem_detail"] = dict(
-            dense = dense_model_mem,
-            moe = moe_model_mem,
-            te_dummy_wgrad=te_dummy_wgrad_model_mem,
-        )
-        # result["with_recompute"] = self.strategy.enable_recompute
-        
-        #-------------------------- 2. compute peak activation in 1F1B--------------------------
-        cur_act_info:PeakPoint = self.pp_state_peak_point[model_name]
-        result["fwd_activation_cache_per_micro_batch"] = f"{cur_act_info.activation_mem_cache/1024/1024/1024:.4f} GB"
-        result["peak_activation_mem_in_1F1B"] = cur_act_info.peak_mem
-        model_mem = result["model_mem"]
-
-        #-------------------------- 3. compute total peak peak mem --------------------------
-        # result["fwd_peak_allocated_mem"] = cur_act_info.fwd_peak_mem
-        # result["bwd_peak_allocated_mem"] = max(cur_act_info.bwd_peak_mem, cur_act_info.recomp_fwd_peak_mem, cur_act_info.recomp_bwd_peak_mem)
-        result["peak_mem"] = (
-            model_mem + 
-            (micro_batch_num-1) * cur_act_info.activation_mem_cache +
-            result["peak_activation_mem_in_1F1B"]
-        )
-        result["peak_mem_with_reserved"] = result["peak_mem"]/self.strategy.mem_factor
-        
-        result["memory_reserved_ratio"] = str(self.strategy.mem_factor)
-        result["peak_path"] = f"{cur_act_info.peak_path}, stage=[{cur_act_info.peak_stage}]"
-        # Convert to human format
-        convert_final_result_to_human_format(result)
-        return result
-
-    def _stage_key_for_pp_rank(self, pp_rank: int):
-        if pp_rank == 0:
-            return FIRST_CHUNK
-        if pp_rank == self.strategy.pp_size - 1:
-            return LAST_CHUNK
-        return MIDDLE_CHUNK
-
-    def _vpp_stage_result_key(self, pp_rank: int):
-        if self.strategy.pp_size <= 1 or pp_rank == 0:
-            return "first_stage"
-        if pp_rank == self.strategy.pp_size - 1:
-            return "last_stage"
-        return f"pp_stage_{pp_rank}"
-
-    def _get_vpp_stage_chunk_names(self, pp_rank: int):
-        stage_key = self._stage_key_for_pp_rank(pp_rank)
-        return stage_key, list(self.vpp_stage_chunk_names.get(stage_key, []))
-
-    def _get_peak_point_for_model(self, model_name: str):
-        peak_point = self.pp_state_peak_point.get(model_name)
-        if peak_point is not None:
-            return peak_point
-        model_obj = self.model_chunk_dict.get(model_name)
-        if model_obj is None:
-            model_obj = self.vpp_chunk_dict.get(model_name)
-        if model_obj is None:
-            raise KeyError(f"Unknown model chunk: {model_name}")
-        peak_point = model_obj.compute_activations()
-        self.pp_state_peak_point[model_name] = peak_point
-        return peak_point
-
-    def _sum_model_mem_for_chunks(self, chunk_names):
-        dense_detail = dict(weight_bytes=0.0, grad_bytes=0.0, state_bytes=0.0)
-        moe_detail = dict(weight_bytes=0.0, grad_bytes=0.0, state_bytes=0.0)
-        te_dummy_wgrad_shapes = set()
-        for chunk_name in chunk_names:
-            model_info = self.vpp_chunk_dict[chunk_name].get_model_info()
-            dense_detail["weight_bytes"] += model_info.dense_weight_bytes
-            dense_detail["grad_bytes"] += model_info.dense_grad_bytes
-            dense_detail["state_bytes"] += model_info.dense_state_bytes
-            moe_detail["weight_bytes"] += model_info.moe_weight_bytes
-            moe_detail["grad_bytes"] += model_info.moe_grad_bytes
-            moe_detail["state_bytes"] += model_info.moe_state_bytes
-            te_dummy_wgrad_shapes |= model_info.te_dummy_wgrad_shapes
-
-        dense_model_mem = dict(
-            all_mem=sum(dense_detail.values()),
-            detail=dense_detail,
-        )
-        moe_model_mem = dict(
-            all_mem=sum(moe_detail.values()),
-            detail=moe_detail,
-        )
-        te_dummy_wgrad_bytes = sum(rows * cols * elem_size for rows, cols, elem_size in te_dummy_wgrad_shapes)
-        te_dummy_wgrad_model_mem = dict(
-            all_mem=te_dummy_wgrad_bytes,
-            detail=dict(
-                dummy_wgrad_bytes=te_dummy_wgrad_bytes,
-                shape_count=len(te_dummy_wgrad_shapes),
-                shapes=sorted(te_dummy_wgrad_shapes),
-            ),
-        )
-        return dense_model_mem, moe_model_mem, te_dummy_wgrad_model_mem
-
-    def _build_sync_vpp_local_phase_sequence(self, pp_rank: int):
-        vp_size = self._vp_size()
-        pp_size = self.strategy.pp_size
-        stage_key, chunk_names = self._get_vpp_stage_chunk_names(pp_rank)
-        if vp_size <= 1 or not chunk_names:
-            return stage_key, []
-
-        total_virtual_microbatches = self.strategy.micro_batch_num * vp_size
-        group_size_per_vp_stage = getattr(
-            self.strategy, "microbatch_group_size_per_vp_stage", None
-        )
-        if group_size_per_vp_stage is None:
-            group_size_per_vp_stage = pp_size
-
-        num_warmup_microbatches = (pp_size - pp_rank - 1) * 2 + (
-            vp_size - 1
-        ) * group_size_per_vp_stage
-        num_warmup_microbatches = min(num_warmup_microbatches, total_virtual_microbatches)
-        num_microbatches_remaining = total_virtual_microbatches - num_warmup_microbatches
-
-        schedule_table = []
-        for min_mb in range(0, self.strategy.micro_batch_num, group_size_per_vp_stage):
-            max_mb = min(self.strategy.micro_batch_num, min_mb + group_size_per_vp_stage)
-            for chunk_idx in range(vp_size):
-                for real_mb in range(min_mb, max_mb):
-                    schedule_table.append((real_mb, chunk_idx))
-
-        def _fwd_ref(virtual_k: int):
-            real_mb, chunk_idx = schedule_table[virtual_k]
-            return {
-                "phase": "fwd",
-                "microbatch": real_mb,
-                "chunk_idx": chunk_idx,
-                "model_name": chunk_names[chunk_idx],
-            }
-
-        def _bwd_ref(virtual_k: int):
-            real_mb, fwd_chunk_idx = schedule_table[virtual_k]
-            chunk_idx = vp_size - 1 - fwd_chunk_idx
-            return {
-                "phase": "bwd",
-                "microbatch": real_mb,
-                "chunk_idx": chunk_idx,
-                "model_name": chunk_names[chunk_idx],
-            }
-
-        sequence = []
-        for virtual_k in range(num_warmup_microbatches):
-            sequence.append(_fwd_ref(virtual_k))
-        for k in range(num_microbatches_remaining):
-            sequence.append(_fwd_ref(k + num_warmup_microbatches))
-            sequence.append(_bwd_ref(k))
-        for virtual_k in range(num_microbatches_remaining, total_virtual_microbatches):
-            sequence.append(_bwd_ref(virtual_k))
-        return stage_key, sequence
-
-    def _build_vpp_chunk_memory_profile(self, model_name: str):
-        peak_point: PeakPoint = self._get_peak_point_for_model(model_name)
-        cache_bytes = peak_point.activation_mem_cache
-        backward_window_peak = max(
-            peak_point.bwd_peak_mem,
-            peak_point.recomp_fwd_peak_mem,
-            peak_point.recomp_bwd_peak_mem,
-        )
-        if backward_window_peak == peak_point.recomp_fwd_peak_mem:
-            bwd_peak_path = peak_point.recomp_fwd_peak_path
-            bwd_peak_stage = "recompute_forward"
-        elif backward_window_peak == peak_point.recomp_bwd_peak_mem:
-            bwd_peak_path = peak_point.recomp_bwd_peak_path
-            bwd_peak_stage = "recompute_backward"
-        else:
-            bwd_peak_path = peak_point.bwd_peak_path
-            bwd_peak_stage = "backward"
-        return {
-            "cache_size_bytes": cache_bytes,
-            "fwd_allocated_delta": cache_bytes,
-            "bwd_allocated_delta": -cache_bytes,
-            "fwd_peak_in_chunk": peak_point.fwd_peak_mem,
-            "bwd_peak_in_chunk": max(0.0, backward_window_peak - cache_bytes),
-            "fwd_peak_path": peak_point.fwd_peak_path,
-            "fwd_peak_stage": "forward",
-            "bwd_peak_path": bwd_peak_path,
-            "bwd_peak_stage": bwd_peak_stage,
-        }
-
-    def _format_vpp_cache_per_microbatch(self, cache_bytes_by_chunk):
-        if not cache_bytes_by_chunk:
-            return "0.0000 GB"
-        values_gb = sorted({cache_bytes / 1024**3 for cache_bytes in cache_bytes_by_chunk.values()})
-        if len(values_gb) == 1:
-            return f"{values_gb[0]:.4f} GB"
-        return f"{values_gb[0]:.4f} ~ {values_gb[-1]:.4f} GB"
-
-    def _analysis_sync_vpp_stage_mem_impl(self, pp_rank: int):
-        stage_key, chunk_names = self._get_vpp_stage_chunk_names(pp_rank)
-        if not chunk_names:
-            return {}
-
-        result = {}
-        dense_model_mem, moe_model_mem, te_dummy_wgrad_model_mem = self._sum_model_mem_for_chunks(chunk_names)
-        result["micro_batch_num"] = self.strategy.micro_batch_num
-        result["micro_batch_size"] = self.strategy.micro_batch_size
-        result["parallel_config"] = {
-            "parallelism": self.strategy.parallelism,
-            "fp8": self.strategy.fp8,
-            "recompute_status": {
-                "layer_num": self.model_config.layer_num,
-                "actual_layer_num": sum(self.vpp_chunk_dict[name].layer_num for name in chunk_names),
-                "recompute_layer": self.strategy.recompute_layer_num,
-                "recompute_recompute_granularity": self.strategy.recompute_granularity,
-            },
-        }
-        result["memory_schedule"] = "sync_vpp_schedule"
-        result["stage_type"] = stage_key
-        result["stage_rank"] = pp_rank
-        result["model_mem"] = (
-            dense_model_mem["all_mem"]
-            + moe_model_mem["all_mem"]
-            + te_dummy_wgrad_model_mem["all_mem"]
-        )
-        result["model_mem_detail"] = dict(
-            dense=dense_model_mem,
-            moe=moe_model_mem,
-            te_dummy_wgrad=te_dummy_wgrad_model_mem,
-        )
-
-        stage_sequence = self._build_sync_vpp_local_phase_sequence(pp_rank)[1]
-        chunk_profiles = {
-            name: self._build_vpp_chunk_memory_profile(name) for name in chunk_names
-        }
-        result["fwd_activation_cache_per_micro_batch"] = self._format_vpp_cache_per_microbatch(
-            {name: profile["cache_size_bytes"] for name, profile in chunk_profiles.items()}
-        )
-
-        live_cache_bytes = 0.0
-        live_cache_entries = 0
-        max_live_cache_entries = 0
-        peak_activation_mem = 0.0
-        peak_path = ""
-        peak_stage = ""
-        for item in stage_sequence:
-            profile = chunk_profiles[item["model_name"]]
-            if item["phase"] == "fwd":
-                peak_in_chunk = profile["fwd_peak_in_chunk"]
-                phase_peak_path = profile["fwd_peak_path"]
-                phase_peak_stage = profile["fwd_peak_stage"]
-                allocated_delta = profile["fwd_allocated_delta"]
-                if allocated_delta > 0:
-                    live_cache_entries += 1
-            else:
-                peak_in_chunk = profile["bwd_peak_in_chunk"]
-                phase_peak_path = profile["bwd_peak_path"]
-                phase_peak_stage = profile["bwd_peak_stage"]
-                allocated_delta = profile["bwd_allocated_delta"]
-                if allocated_delta < 0 and profile["cache_size_bytes"] > 0:
-                    live_cache_entries -= 1
-
-            phase_peak_mem = live_cache_bytes + peak_in_chunk
-            if phase_peak_mem >= peak_activation_mem:
-                peak_activation_mem = phase_peak_mem
-                peak_path = (
-                    f"{item['model_name']}[mb{item['microbatch']},chunk{item['chunk_idx']}]: "
-                    f"{phase_peak_path}"
-                )
-                peak_stage = phase_peak_stage
-
-            live_cache_bytes += allocated_delta
-            max_live_cache_entries = max(max_live_cache_entries, live_cache_entries)
-
-        assert abs(live_cache_bytes) < 1e-6, (
-            f"sync VPP memory aggregation should end with zero live cache, got {live_cache_bytes}"
-        )
-        assert live_cache_entries == 0, (
-            f"sync VPP memory aggregation should end with zero live cache entries, got {live_cache_entries}"
-        )
-
-        result["cached_micro_batch_num"] = max_live_cache_entries
-        result["peak_activation_mem_in_1F1B"] = peak_activation_mem
-        result["peak_mem"] = result["model_mem"] + peak_activation_mem
-        result["peak_mem_with_reserved"] = result["peak_mem"] / self.strategy.mem_factor
-        result["memory_reserved_ratio"] = str(self.strategy.mem_factor)
-        result["peak_path"] = f"{peak_path}, stage=[{peak_stage}]"
-        convert_final_result_to_human_format(result)
-        return result
-
-    def analysis_mem(self):
-        """Based the simulation result, analyze the memory usage"""
-        vp_size = self._vp_size()
+    def _model_info_for_stage_accounting(self, model_name, pp_rank=None):
         if (
-            vp_size > 1
-            and self.vpp_stage_chunk_names.get(FIRST_CHUNK)
-            and not self.strategy.pp_comm_async
+            pp_rank is not None
+            and self._vp_size() > 1
+            and self.pp_rank_vpp_chunk_names.get(pp_rank)
         ):
-            if self.strategy.pp_size == 1:
-                return Result(self._analysis_sync_vpp_stage_mem_impl(0))
-            result = {}
-            for pp_rank in range(self.strategy.pp_size):
-                result[self._vpp_stage_result_key(pp_rank)] = self._analysis_sync_vpp_stage_mem_impl(pp_rank)
-            return Result(result)
+            model_info = ModuleMemoryInfo()
+            for chunk_name in self.pp_rank_vpp_chunk_names[pp_rank]:
+                model_info += self.vpp_chunk_dict[chunk_name].get_model_info()
+            return model_info
+        return self.model_chunk_dict[model_name].get_model_info()
 
-        if self.strategy.pp_size == 1:
-            result = self._analysis_mem_impl(
-                micro_batch_num=1, model_name=FIRST_CHUNK
+    def _main_grad_element_size_for_model_name(self, model_name, pp_rank=None):
+        if (
+            pp_rank is not None
+            and self._vp_size() > 1
+            and self.pp_rank_vpp_chunk_names.get(pp_rank)
+        ):
+            first_chunk = self.pp_rank_vpp_chunk_names[pp_rank][0]
+            return self.vpp_chunk_dict[first_chunk].main_grad_element_size
+        return self.model_chunk_dict[model_name].main_grad_element_size
+
+    def _stage_chunk_model_infos(self, model_name, pp_rank=None):
+        """Model info of each DDP model chunk on the stage (one per VPP chunk)."""
+        if (
+            pp_rank is not None
+            and self._vp_size() > 1
+            and self.pp_rank_vpp_chunk_names.get(pp_rank)
+        ):
+            return [
+                self.vpp_chunk_dict[chunk_name].get_model_info()
+                for chunk_name in self.pp_rank_vpp_chunk_names[pp_rank]
+            ]
+        return [self.model_chunk_dict[model_name].get_model_info()]
+
+    def _compute_optim_time(self, model_name, pp_rank=None):
+        # we use the chunk weight accessed time as the optim time
+        model_info = self._model_info_for_stage_accounting(model_name, pp_rank=pp_rank)
+        return optimizer_memory_times(
+            self.system,
+            model_info,
+            self.strategy,
+            chunk_model_infos=self._stage_chunk_model_infos(model_name, pp_rank),
+        )
+
+    def _compute_dp_time(self, model_name, pp_rank=None):
+        # TODO: support overlap
+        main_grad_element_size = self._main_grad_element_size_for_model_name(
+            model_name,
+            pp_rank=pp_rank,
+        )
+        model_info = self._model_info_for_stage_accounting(model_name, pp_rank=pp_rank)
+        chunk_model_infos = self._stage_chunk_model_infos(model_name, pp_rank)
+        if pp_rank is None:
+            pp_rank = next(r for r, n in self._iter_pp_rank_chunks() if n == model_name)
+        chunk_names = self.pp_rank_vpp_chunk_names.get(pp_rank, []) if self._vp_size() > 1 else []
+        stage_strategy = self._strategy_for_model_name(chunk_names[0] if chunk_names else model_name)
+        if any(self._strategy_for_model_name(name).expert_dist_opt != stage_strategy.expert_dist_opt
+               for name in chunk_names[1:]):
+            raise ValueError(
+                "expert_dist_opt must agree across VPP chunks on PP stage "
+                f"{pp_rank}; use a physical-stage override"
             )
-        elif self.strategy.pp_size == 2:
-            # add more condition here to ensure the correctness the order of pp stage in result
-            result = {"first_stage": {}, "last_stage": {}}
-            result["first_stage"] = self._analysis_mem_impl(
-                micro_batch_num=self.strategy.pp_size, model_name=FIRST_CHUNK
-            ) # The 0th stage, here should be the corresponding 1F1B, the ac of stage1 needs to hold pp_size mbs (micro batch size)
-            result["last_stage"] = self._analysis_mem_impl(
-                micro_batch_num=1, model_name=LAST_CHUNK
-            )
-        elif self.strategy.pp_size>2: 
-            result = {"first_stage": {}, "middle_stage": {},"last_stage": {}}
-            result["first_stage"] = self._analysis_mem_impl(
-                micro_batch_num=self.strategy.pp_size, model_name=FIRST_CHUNK
-            ) # The 0th stage, here should be the corresponding 1F1B, the ac of stage1 needs to hold pp_size mbs (micro batch size)
-            result["middle_stage"] = self._analysis_mem_impl(
-                micro_batch_num=self.strategy.pp_size-1, model_name=MIDDLE_CHUNK
-            ) # The first stage, here should be the corresponding 1F1B, the ac of stage2 needs to hold pp_size-1 mbs (micro batch size)
-            result["last_stage"] = self._analysis_mem_impl(
-                micro_batch_num=1, model_name=LAST_CHUNK
-            )
-        return Result(result)
+        stages = self.embedding_group_stages()
+        embedding_numel = (
+            self.model_config.vocab_size * self.model_config.hidden_size / stage_strategy.tp_size
+            if pp_rank in stages
+            else 0
+        )
+        return dp_times(
+            self.system,
+            stage_strategy,
+            model_type=self.model_config.model_type,
+            model_info=model_info,
+            dtype_size=self.dtype_to_element_size[stage_strategy.dtype],
+            main_grad_element_size=main_grad_element_size,
+            embedding_grad_bytes=embedding_numel * main_grad_element_size,
+            embedding_group_size=len(stages),
+            chunk_model_infos=chunk_model_infos,
+        )
+
+    def embedding_group_stages(self):
+        """PP ranks of Megatron's embedding group: the first stage plus every
+        stage holding a copy of its word embedding (an MTP stage, or a tied
+        output layer); empty when no other stage holds one."""
+        tied = self.model_config.share_embeddings_and_output_weights
+        holders = [
+            layout.pp_rank
+            for layout in self.stage_layouts
+            if not layout.preprocess
+            and (layout.mtp_embedding_process
+                 or (layout.mtp_process and not layout.mtp_external_embedding)
+                 or (tied and layout.lm_loss_process))
+        ]
+        return [0] + holders if holders else []
+
 
     def _analysis_single_batch_cost_impl(  # pylint: disable=invalid-name
-        self, enable_recompute=True, model_name="first_stage_chunk"
+        self, enable_recompute=None, model_name="first_stage_chunk"
     ):
         # compute time = module fwd time + module bwd time + update time
         # comm time = tp time + pp_time + dp_time
@@ -1999,6 +1557,8 @@ class PerfLLM(PerfBase):
 
         compute_info = self.model_chunk_dict[model_name].get_compute_info()
         cost_info = self.model_chunk_dict[model_name].get_cost_info()
+        if enable_recompute is None:
+            enable_recompute = self._strategy_for_model_name(model_name).enable_recompute
 
         cost_batch_stat["fwd_time"] = cost_info.fwd_time
         cost_batch_stat["bwd_time"] = cost_info.bwd_time
@@ -2095,206 +1655,13 @@ class PerfLLM(PerfBase):
         return result
     
     def calculate_1f1b_bubble(self, pp, mbc, forward_times, backward_times, draw=False, stage_phases=None, return_schedules=False):
-        if stage_phases is None:
-            schedules = [[] for _ in range(pp)]
-            fwd_ready = [[0] for _ in range(pp)]
-            bwd_ready = [[0] for _ in range(pp)]
-
-            for step in range(mbc):
-                for rank in range(pp):
-                    warmup_step = pp - 1 - rank
-                    if step < warmup_step:
-                        current_time = schedules[rank][-1]["end"] if schedules[rank] else 0
-                        prev_fwd = fwd_ready[rank - 1][-1] if rank > 0 else 0
-                        start_time = max(current_time, prev_fwd)
-                        duration = forward_times[rank]
-                        schedules[rank].append({"kind": "F", "mb": len(fwd_ready[rank]), "start": start_time, "duration": duration, "end": start_time + duration, "label": "fwd_compute"})
-                        fwd_ready[rank].append(start_time + duration)
-                    else:
-                        current_time = schedules[rank][-1]["end"] if schedules[rank] else 0
-                        prev_fwd = fwd_ready[rank - 1][-1] if rank > 0 else 0
-                        start_time = max(current_time, prev_fwd)
-                        duration = forward_times[rank]
-                        schedules[rank].append({"kind": "F", "mb": len(fwd_ready[rank]), "start": start_time, "duration": duration, "end": start_time + duration, "label": "fwd_compute"})
-                        fwd_ready[rank].append(start_time + duration)
-
-                        current_time = schedules[rank][-1]["end"]
-                        next_bwd = bwd_ready[rank + 1][-1] if rank < pp - 1 else 0
-                        start_time = max(current_time, next_bwd)
-                        duration = backward_times[rank]
-                        schedules[rank].append({"kind": "B", "mb": len(bwd_ready[rank]), "start": start_time, "duration": duration, "end": start_time + duration, "label": "bwd_compute"})
-                        bwd_ready[rank].append(start_time + duration)
-
-            for step in range(pp - 1, -1, -1):
-                for rank in range(step):
-                    current_time = schedules[rank][-1]["end"]
-                    next_bwd = bwd_ready[rank + 1][-1] if rank < pp - 1 else 0
-                    start_time = max(current_time, next_bwd)
-                    duration = backward_times[rank]
-                    schedules[rank].append({"kind": "B", "mb": len(bwd_ready[rank]), "start": start_time, "duration": duration, "end": start_time + duration, "label": "bwd_compute"})
-                    bwd_ready[rank].append(start_time + duration)
-
-            max_time = max(s[-1]["end"] for s in schedules)
-        else:
-            schedules = [[] for _ in range(pp)]
-            local_t = [0.0] * pp
-
-            class _Op:
-                __slots__ = ("kind", "mb", "gid", "dur", "peer", "label", "chunk_idx", "virtual_idx")
-
-                def __init__(self, kind, mb, gid, dur, peer, label, chunk_idx=None, virtual_idx=None):
-                    self.kind = kind
-                    self.mb = mb
-                    self.gid = gid
-                    self.dur = dur
-                    self.peer = peer
-                    self.label = label
-                    self.chunk_idx = chunk_idx
-                    self.virtual_idx = virtual_idx
-
-            def _record(rank, op, start, end):
-                schedules[rank].append(
-                    {
-                        "kind": op.kind,
-                        "mb": op.mb,
-                        "start": start,
-                        "duration": end - start,
-                        "end": end,
-                        "label": op.label,
-                        "chunk_idx": op.chunk_idx,
-                        "virtual_idx": op.virtual_idx,
-                        "gid": op.gid,
-                    }
-                )
-
-            def _append_ordered_comm(rank, send_ops, recv_ops, out):
-                ordered = send_ops + recv_ops if (rank % 2) else recv_ops + send_ops
-                out.extend(ordered)
-
-            op_queues = [[] for _ in range(pp)]
-            for rank in range(pp):
-                spec = stage_phases[rank]
-                num_warmup = min(pp - rank - 1, mbc)
-                num_remaining = mbc - num_warmup
-                fwd_idx = 0
-                bwd_idx = 0
-
-                def _append_recv_prev_forward(idx):
-                    if rank > 0 and spec["fwd_recv"] > 0:
-                        gid = ("fwd", idx, rank - 1, rank)
-                        op_queues[rank].append(_Op("recv", idx, gid, spec["fwd_recv"], rank - 1, "recv_prev"))
-
-                def _append_send_next_forward(idx, out=None):
-                    if rank < pp - 1 and spec["fwd_send"] > 0:
-                        gid = ("fwd", idx, rank, rank + 1)
-                        target = op_queues[rank] if out is None else out
-                        target.append(_Op("send", idx, gid, spec["fwd_send"], rank + 1, "send_next"))
-
-                def _append_recv_next_backward(idx):
-                    if rank < pp - 1 and spec["bwd_recv"] > 0:
-                        gid = ("bwd", idx, rank + 1, rank)
-                        op_queues[rank].append(_Op("recv", idx, gid, spec["bwd_recv"], rank + 1, "recv_next"))
-
-                def _append_send_prev_backward(idx, out=None):
-                    if rank > 0 and spec["bwd_send"] > 0:
-                        gid = ("bwd", idx, rank, rank - 1)
-                        target = op_queues[rank] if out is None else out
-                        target.append(_Op("send", idx, gid, spec["bwd_send"], rank - 1, "send_prev"))
-
-                for _ in range(num_warmup):
-                    if rank != 0:
-                        _append_recv_prev_forward(fwd_idx)
-                    op_queues[rank].append(_Op("F", fwd_idx, None, spec["fwd_compute"], None, "fwd_compute"))
-                    if rank != pp - 1:
-                        _append_send_next_forward(fwd_idx)
-                    fwd_idx += 1
-
-                for i in range(num_remaining):
-                    last_iteration = i == (num_remaining - 1)
-                    if rank != 0 and i == 0:
-                        _append_recv_prev_forward(fwd_idx)
-                    op_queues[rank].append(_Op("F", fwd_idx, None, spec["fwd_compute"], None, "fwd_compute"))
-                    if rank != pp - 1:
-                        send_ops, recv_ops = [], []
-                        _append_send_next_forward(fwd_idx, send_ops)
-                        gid = ("bwd", bwd_idx, rank + 1, rank)
-                        if spec["bwd_recv"] > 0:
-                            recv_ops.append(_Op("recv", bwd_idx, gid, spec["bwd_recv"], rank + 1, "recv_next"))
-                        _append_ordered_comm(rank, send_ops, recv_ops, op_queues[rank])
-                    fwd_idx += 1
-
-                    op_queues[rank].append(_Op("B", bwd_idx, None, spec["bwd_compute"], None, "bwd_compute"))
-
-                    if last_iteration:
-                        if rank != 0:
-                            _append_send_prev_backward(bwd_idx)
-                        bwd_idx += 1
-                    else:
-                        if rank != 0:
-                            send_ops, recv_ops = [], []
-                            _append_send_prev_backward(bwd_idx, send_ops)
-                            gid = ("fwd", fwd_idx, rank - 1, rank)
-                            if spec["fwd_recv"] > 0:
-                                recv_ops.append(_Op("recv", fwd_idx, gid, spec["fwd_recv"], rank - 1, "recv_prev"))
-                            _append_ordered_comm(rank, send_ops, recv_ops, op_queues[rank])
-                        bwd_idx += 1
-
-                for _ in range(num_warmup):
-                    if rank != pp - 1:
-                        _append_recv_next_backward(bwd_idx)
-                    op_queues[rank].append(_Op("B", bwd_idx, None, spec["bwd_compute"], None, "bwd_compute"))
-                    if rank != 0:
-                        _append_send_prev_backward(bwd_idx)
-                    bwd_idx += 1
-
-            while any(op_queues):
-                progressed = False
-
-                for rank in range(pp):
-                    if not op_queues[rank]:
-                        continue
-                    op = op_queues[rank][0]
-                    if op.kind not in ("F", "B"):
-                        continue
-                    start = local_t[rank]
-                    end = start + op.dur
-                    _record(rank, op, start, end)
-                    local_t[rank] = end
-                    op_queues[rank].pop(0)
-                    progressed = True
-
-                matched = set()
-                for rank in range(pp):
-                    if rank in matched or not op_queues[rank]:
-                        continue
-                    op = op_queues[rank][0]
-                    if op.kind not in ("send", "recv"):
-                        continue
-                    peer = op.peer
-                    if peer is None or peer in matched or not op_queues[peer]:
-                        continue
-                    peer_op = op_queues[peer][0]
-                    if peer_op.kind not in ("send", "recv"):
-                        continue
-                    if op.gid != peer_op.gid or op.kind == peer_op.kind:
-                        continue
-                    start_rank = local_t[rank]
-                    start_peer = local_t[peer]
-                    end = max(start_rank, start_peer) + max(op.dur, peer_op.dur)
-                    _record(rank, op, start_rank, end)
-                    _record(peer, peer_op, start_peer, end)
-                    local_t[rank] = end
-                    local_t[peer] = end
-                    op_queues[rank].pop(0)
-                    op_queues[peer].pop(0)
-                    matched.add(rank)
-                    matched.add(peer)
-                    progressed = True
-
-                if not progressed:
-                    raise RuntimeError(f"1F1B phase scheduler deadlock: {[q[0].label if q else None for q in op_queues]}")
-
-            max_time = max(local_t) if local_t else 0.0
+        max_time, schedules = calculate_1f1b_bubble_schedule(
+            pp,
+            mbc,
+            forward_times,
+            backward_times,
+            stage_phases=stage_phases,
+        )
 
         if draw:
             output_json_path = draw if isinstance(draw, str) else os.path.abspath("corrected_1F1B_pipeline_trace.json")
@@ -2306,16 +1673,8 @@ class PerfLLM(PerfBase):
         return max_time
 
     def _get_vpp_chunk_phase_inputs(self, pp_rank: int, chunk_idx: int):
-        if pp_rank == 0:
-            stage_key = FIRST_CHUNK
-            fallback_name = FIRST_CHUNK
-        elif pp_rank == self.strategy.pp_size - 1:
-            stage_key = LAST_CHUNK
-            fallback_name = LAST_CHUNK
-        else:
-            stage_key = MIDDLE_CHUNK
-            fallback_name = MIDDLE_CHUNK
-        chunk_names = self.vpp_stage_chunk_names.get(stage_key, [])
+        fallback_name = self._pp_rank_chunk_name(pp_rank)
+        chunk_names = self.pp_rank_vpp_chunk_names.get(pp_rank, [])
         model_name = chunk_names[chunk_idx] if chunk_idx < len(chunk_names) else fallback_name
         return model_name, self._compute_single_batch_phase_inputs(model_name)
 
@@ -2323,6 +1682,7 @@ class PerfLLM(PerfBase):
         return self._compute_interleaved_sync_schedule_from_ppschedule(return_schedules=return_schedules, draw=draw)
 
     def _compute_interleaved_sync_schedule_from_ppschedule(self, return_schedules=False, draw=False):
+        validate_pp_schedule_support(self.strategy, self._vp_size())
         pp_size = self.strategy.pp_size
         vp_size = self._vp_size()
         mbc = self.strategy.micro_batch_num
@@ -2332,265 +1692,39 @@ class PerfLLM(PerfBase):
                 "perf interleaved sync schedule does not support async VPP; "
                 "disable pp_comm_async or use simulate() for async VPP runtime behavior"
             )
-        from types import SimpleNamespace
-        from simumax.core.base_struct import BaseModel, AtomModel, FwdQue, BwdStk, State_Thread
-        from simumax.core.transformer.pipeline_schedule import PpSchedule
-
-        schedules = [[] for _ in range(pp_size)]
-        local_t = [0.0] * pp_size
-
-        class _DummyStageModel(BaseModel):
-            def __init__(self, *, strategy, system, hidden_size, phase, model_name, chunk_idx, vp_size):
-                super().__init__(specific_name=model_name)
-                self.strategy = strategy
-                self.system = system
-                self.model_config = SimpleNamespace(hidden_size=hidden_size)
-                self.phase = phase
-                self.chunk_idx = chunk_idx
-                self.vp_size = vp_size
-                self.layers = [AtomModel(fwd_cost=phase["fwd_compute"], bwd_cost=phase["bwd_compute"], specific_name="perf_stage")]
-
-            def prefill(self, args, call_stk='', com_buff=None):
-                self.call_stk = call_stk + self.call_stk
-                self._real_mb = args.microbatch
-                self._mb_virtual = getattr(args, "virtual_microbatch", args.microbatch)
-
-            def prefill_fwd(self):
-                q = super().prefill_fwd()
-                q._perf_kind = "F"
-                q._perf_label = self.call_stk.lstrip("-")
-                q._perf_mb = self._real_mb
-                q._perf_chunk_idx = self.chunk_idx
-                return q
-
-            def prefill_bwd(self):
-                q = super().prefill_bwd()
-                q._perf_kind = "B"
-                q._perf_label = self.call_stk.lstrip("-")
-                q._perf_mb = self._real_mb
-                q._perf_chunk_idx = self.chunk_idx
-                return q
-
-        class _Op:
-            __slots__ = (
-                "kind",
-                "mb",
-                "gid",
-                "dur",
-                "label",
-                "chunk_idx",
-                "virtual_idx",
-                "bundle_ops",
-                "posted",
-                "remaining",
-                "start_t",
-                "max_end",
-                "ready_t",
-                "done",
-                "wait_gid",
+        group_size_per_vp_stage = getattr(
+            self.strategy, "microbatch_group_size_per_vp_stage", None
+        )
+        if group_size_per_vp_stage is None:
+            group_size_per_vp_stage = pp_size
+        if group_size_per_vp_stage > mbc or group_size_per_vp_stage < pp_size:
+            raise RuntimeError(
+                "perf sync VPP schedule requires "
+                "microbatch_group_size_per_vp_stage to be in "
+                f"[pp_size={pp_size}, micro_batch_num={mbc}], got "
+                f"{group_size_per_vp_stage}."
             )
-            def __init__(
-                self,
-                kind,
-                mb,
-                gid,
-                dur,
-                label,
-                chunk_idx=None,
-                virtual_idx=None,
-                bundle_ops=None,
-            ):
-                self.kind = kind
-                self.mb = mb
-                self.gid = gid
-                self.dur = dur
-                self.label = label
-                self.chunk_idx = chunk_idx
-                self.virtual_idx = virtual_idx
-                self.bundle_ops = bundle_ops or []
-                self.posted = False
-                self.remaining = len(self.bundle_ops)
-                self.start_t = None
-                self.max_end = 0.0
-                self.ready_t = None
-                self.done = False
-                self.wait_gid = None
-
-        def _record(rank, op, start, end):
-            schedules[rank].append(
-                {
-                    "kind": op.kind,
-                    "mb": op.mb,
-                    "start": start,
-                    "duration": end - start,
-                    "end": end,
-                    "label": op.label,
-                    "chunk_idx": op.chunk_idx,
-                    "virtual_idx": op.virtual_idx,
-                    "gid": op.gid,
-                }
+        final_microbatch_group_size = mbc % group_size_per_vp_stage
+        if 0 < final_microbatch_group_size < pp_size:
+            raise RuntimeError(
+                "perf sync VPP schedule requires the final partial microbatch "
+                "group size to be either 0 or at least pp_size. "
+                f"Got micro_batch_num={mbc}, "
+                f"microbatch_group_size_per_vp_stage={group_size_per_vp_stage}, "
+                f"final_microbatch_group_size={final_microbatch_group_size}, "
+                f"pp_size={pp_size}. This matches Megatron's interleaved "
+                "pipeline guard and avoids dependency bubbles/unmatched "
+                "blocking p2p rendezvous."
             )
-
-        job_queues = [[] for _ in range(pp_size)]
-        for pp_rank in range(pp_size):
-            if pp_rank == 0:
-                stage_key = FIRST_CHUNK
-            elif pp_rank == pp_size - 1:
-                stage_key = LAST_CHUNK
-            else:
-                stage_key = MIDDLE_CHUNK
-            stage_models = []
-            for chunk_idx, model_name in enumerate(self.vpp_stage_chunk_names.get(stage_key, [])):
-                _, phase = self._get_vpp_chunk_phase_inputs(pp_rank, chunk_idx)
-                stage_models.append(
-                    _DummyStageModel(
-                        strategy=self.strategy,
-                        system=self.system,
-                        hidden_size=self.model_config.hidden_size,
-                        phase=phase,
-                        model_name=f"{model_name}_model",
-                        chunk_idx=chunk_idx,
-                        vp_size=vp_size,
-                    )
-                )
-            sched = PpSchedule(self.strategy, self.system, stage_models)
-            rank = get_pp_stage_representative_rank(pp_rank, self.strategy)
-            args = SimpleNamespace(thread_state=State_Thread(), rank=rank, microbatch=0)
-            jobs = sched.prefill_batch(args, com_buff=None)
-            for job in jobs:
-                if isinstance(job, FwdQue):
-                    if getattr(job, "_perf_kind", None) == "F":
-                        dur = sum(getattr(leaf, "fwd_cost", 0.0) for leaf in job.que)
-                        job_queues[pp_rank].append(
-                            _Op("F", job._perf_mb, None, dur, job._perf_label, chunk_idx=job._perf_chunk_idx)
-                        )
-                    else:
-                        bundle_ops = []
-                        for leaf in job.que:
-                            label = leaf.__class__.__name__
-                            kind = "send" if label.startswith("send") else "recv"
-                            bundle_ops.append(
-                                _Op(kind, None, leaf.id, getattr(leaf, "fwd_cost", 0.0), label)
-                            )
-                        if bundle_ops:
-                            job_queues[pp_rank].append(
-                                _Op("comm", None, None, 0.0, "comm", bundle_ops=bundle_ops)
-                            )
-                elif isinstance(job, BwdStk):
-                    if getattr(job, "_perf_kind", None) == "B":
-                        dur = sum(getattr(leaf, "bwd_cost", 0.0) for leaf in job.stk)
-                        job_queues[pp_rank].append(
-                            _Op("B", job._perf_mb, None, dur, job._perf_label, chunk_idx=job._perf_chunk_idx)
-                        )
-                    else:
-                        bundle_ops = []
-                        for leaf in reversed(job.stk):
-                            label = leaf.__class__.__name__
-                            kind = "send" if label.startswith("send") else "recv"
-                            bundle_ops.append(
-                                _Op(kind, None, leaf.id, getattr(leaf, "bwd_cost", 0.0), label)
-                            )
-                        if bundle_ops:
-                            job_queues[pp_rank].append(
-                                _Op("comm", None, None, 0.0, "comm", bundle_ops=bundle_ops)
-                            )
-
-        heap = []
-        ver = [0] * pp_size
-        waiting = {}
-
-        def _push(rank):
-            ver[rank] += 1
-            heapq.heappush(heap, (local_t[rank], rank, ver[rank]))
-
-        for rank in range(pp_size):
-            _push(rank)
-
-        while any(job_queues) or waiting:
-            if not heap:
-                raise RuntimeError(f"interleaved sync scheduler deadlock: {[q[0].label if q else None for q in job_queues]}")
-            _, rank, token = heapq.heappop(heap)
-            if token != ver[rank]:
-                continue
-            if not job_queues[rank]:
-                continue
-            op = job_queues[rank][0]
-            if op.kind in ("F", "B"):
-                start = local_t[rank]
-                end = start + op.dur
-                _record(rank, op, start, end)
-                local_t[rank] = end
-                job_queues[rank].pop(0)
-                _push(rank)
-                continue
-
-            if op.kind != "comm":
-                raise RuntimeError(f"unknown op kind in perf interleaved scheduler: {op.kind}")
-
-            op.posted = True
-            if op.start_t is None:
-                op.start_t = local_t[rank]
-            submit_t = local_t[rank]
-            local_cursor = submit_t
-            op.max_end = max(op.max_end, submit_t)
-            op.wait_gid = None
-
-            for sub_op in op.bundle_ops:
-                if sub_op.done:
-                    continue
-                if sub_op.ready_t is None:
-                    # A blocking batched p2p call issues all non-None ops
-                    # together, so every sub-op in the bundle shares the same
-                    # local submission timestamp.
-                    sub_op.ready_t = submit_t
-
-                waiter = waiting.get(sub_op.gid)
-                if waiter is None:
-                    waiting[sub_op.gid] = (rank, op, sub_op)
-                    if op.wait_gid is None:
-                        op.wait_gid = sub_op.gid
-                    continue
-
-                peer_rank, peer_step, peer_sub_op = waiter
-                if peer_rank == rank:
-                    if peer_step is not op or peer_sub_op is not sub_op:
-                        raise RuntimeError(f"duplicate waiting rank for gid {sub_op.gid}")
-                    if op.wait_gid is None:
-                        op.wait_gid = sub_op.gid
-                    continue
-                if peer_sub_op.kind == sub_op.kind:
-                    raise RuntimeError(
-                        f"same-kind rendezvous for gid {sub_op.gid}: {peer_sub_op.kind}"
-                    )
-                waiting.pop(sub_op.gid, None)
-
-                end = max(sub_op.ready_t, peer_sub_op.ready_t) + max(sub_op.dur, peer_sub_op.dur)
-                _record(rank, sub_op, sub_op.ready_t, end)
-                _record(peer_rank, peer_sub_op, peer_sub_op.ready_t, end)
-                sub_op.done = True
-                peer_sub_op.done = True
-                local_cursor = max(local_cursor, end)
-                op.max_end = max(op.max_end, end)
-                local_t[peer_rank] = max(local_t[peer_rank], end)
-                peer_step.max_end = max(peer_step.max_end, end)
-
-                if (
-                    peer_step.wait_gid == sub_op.gid
-                    and job_queues[peer_rank]
-                    and job_queues[peer_rank][0] is peer_step
-                ):
-                    _push(peer_rank)
-
-            local_t[rank] = max(local_t[rank], local_cursor)
-
-            op.remaining = sum(0 if sub_op.done else 1 for sub_op in op.bundle_ops)
-
-            if op.remaining == 0:
-                local_t[rank] = max(local_t[rank], op.max_end)
-                job_queues[rank].pop(0)
-                _push(rank)
-
-        max_time = max(local_t) if local_t else 0.0
+        job_queues = build_interleaved_pp_schedule_job_queues(
+            strategy=self.strategy,
+            system=self.system,
+            hidden_size=self.model_config.hidden_size,
+            vp_size=vp_size,
+            pp_rank_vpp_chunk_names=self.pp_rank_vpp_chunk_names,
+            get_vpp_chunk_phase_inputs=self._get_vpp_chunk_phase_inputs,
+        )
+        max_time, schedules = run_interleaved_pp_schedule_job_queues(job_queues)
         if draw:
             output_json_path = draw if isinstance(draw, str) else os.path.abspath("corrected_vpp_1F1B_pipeline_trace.json")
             export_pipeline_schedule_trace(
@@ -2604,11 +1738,71 @@ class PerfLLM(PerfBase):
             return max_time, schedules
         return max_time
 
+    def _compute_async_pp_schedule(self, return_schedules=False, *, defer_wgrad=False,
+                                   overlap_wgrad=None):
+        from simumax.core.perf_async_pp import build_async_pp_queues, run_async_pp_queues
+
+        stage_specs = []
+        for pp_rank in range(self.strategy.pp_size):
+            names = self.pp_rank_vpp_chunk_names.get(pp_rank, [])
+            if self._vp_size() <= 1 or not names:
+                names = [self._pp_rank_chunk_name(pp_rank)]
+            specs = []
+            for name in names:
+                model = self._model_obj_for_chunk_name(name)
+                specs.append((
+                    name, self._compute_single_batch_phase_inputs(name),
+                    getattr(model, "input_sequence_factor", 1),
+                    getattr(model, "output_sequence_factor", 1),
+                ))
+            stage_specs.append(specs)
+        from copy import copy
+
+        schedule_strategy = copy(self.strategy)
+        if not defer_wgrad:
+            schedule_strategy.disable_wgrad_delay()
+        if overlap_wgrad is not None:
+            schedule_strategy.pp_overlap_wgrad = overlap_wgrad
+        if schedule_strategy.pp_overlap_wgrad and not defer_wgrad and self.strategy.wgrad_delay_enabled():
+            # The control must restore the selected H1 W to this local tail.
+            stage_specs = [[(name, {**phase, 'pp_wgrad_ms': phase.get('pp_wgrad_ms', 0.0)
+                            + sum(phase.get('deferred_fc1_wgrad_times', ()))}, inf, outf)
+                            for name, phase, inf, outf in specs] for specs in stage_specs]
+        queues = build_async_pp_queues(
+            strategy=schedule_strategy, system=self.system,
+            hidden_size=self.model_config.hidden_size, stage_specs=stage_specs,
+        )
+        duration, schedules = run_async_pp_queues(
+            queues, defer_wgrad=defer_wgrad,
+        )
+        return (duration, schedules) if return_schedules else duration
+
     def export_pp_schedule_trace(self, output_json_path):
+        validate_pp_schedule_support(self.strategy, self._vp_size())
         output_json_path = os.path.abspath(output_json_path)
         os.makedirs(os.path.dirname(output_json_path), exist_ok=True)
         vp_size = self._vp_size()
-        if vp_size > 1 and self.vpp_stage_chunk_names.get(FIRST_CHUNK):
+        if (self.strategy.wgrad_delay_enabled() or self.strategy.pp_overlap_wgrad
+                or self.strategy.overlap_moe_expert_parallel_comm):
+            _, schedules = self._compute_async_pp_schedule(return_schedules=True,
+                defer_wgrad=self.strategy.wgrad_delay_enabled())
+            export_pipeline_schedule_trace(
+                schedules, output_json_path,
+                title=("perf_coarse_ep_overlap" if self.strategy.overlap_moe_expert_parallel_comm
+                       else "perf_coarse_pp_wgrad_overlap" if self.strategy.pp_overlap_wgrad
+                       else "perf_coarse_deferred_fc1_wgrad"),
+                serialize_comm_lanes=False,
+            )
+            return output_json_path
+        if self.strategy.pp_size > 1 and self.strategy.pp_comm_async:
+            _, schedules = self._compute_async_pp_schedule(return_schedules=True)
+            export_pipeline_schedule_trace(
+                schedules, output_json_path,
+                title=f"perf_async_pp{self.strategy.pp_size}_vp{vp_size}_mbc{self.strategy.micro_batch_num}",
+                serialize_comm_lanes=False,
+            )
+            return output_json_path
+        if vp_size > 1 and self.pp_rank_vpp_chunk_names.get(0):
             _, schedules = self._compute_interleaved_sync_schedule(return_schedules=True)
             export_pipeline_schedule_trace(
                 schedules,
@@ -2618,11 +1812,10 @@ class PerfLLM(PerfBase):
             )
             return output_json_path
 
-        stage_phases = [self._compute_single_batch_phase_inputs(FIRST_CHUNK)]
-        if self.strategy.pp_size > 2:
-            stage_phases.extend([self._compute_single_batch_phase_inputs(MIDDLE_CHUNK)] * (self.strategy.pp_size - 2))
-        if self.strategy.pp_size > 1:
-            stage_phases.append(self._compute_single_batch_phase_inputs(LAST_CHUNK))
+        stage_phases = [
+            self._compute_single_batch_phase_inputs(chunk_name)
+            for _, chunk_name in self._iter_pp_rank_chunks()
+        ]
         _, schedules = self.calculate_1f1b_bubble(
             self.strategy.pp_size,
             self.strategy.micro_batch_num,
@@ -2634,91 +1827,191 @@ class PerfLLM(PerfBase):
         export_pipeline_schedule_trace(schedules, output_json_path, title=f"perf_sync_pp{self.strategy.pp_size}_mbc{self.strategy.micro_batch_num}")
         return output_json_path
     def _chunk_stage_key(self, model_name):
+        if model_name in self.chunk_base_stage_key:
+            return self.chunk_base_stage_key[model_name]
         if model_name in (FIRST_CHUNK, MIDDLE_CHUNK, LAST_CHUNK):
             return model_name
         for stage_key, chunk_names in self.vpp_stage_chunk_names.items():
             if model_name in chunk_names:
-                return stage_key
+                return self.chunk_base_stage_key.get(stage_key, stage_key)
         return model_name
 
+    def _strategy_for_model_name(self, model_name):
+        if model_name in getattr(self, "vpp_chunk_strategy_dict", {}):
+            return self.vpp_chunk_strategy_dict[model_name]
+        if model_name in getattr(self, "chunk_strategy_dict", {}):
+            return self.chunk_strategy_dict[model_name]
+        return self.strategy
+
+    def _chunk_stage_multiplicity(self, model_name):
+        if model_name in self.vpp_chunk_dict:
+            count = 0
+            for chunk_names in self.pp_rank_vpp_chunk_names.values():
+                if model_name in chunk_names:
+                    count += 1
+            return max(1, count)
+        return len(self.chunk_stage_ranks.get(model_name, [model_name]))
+
+    @staticmethod
+    def _vpp_chunk_index_from_name(model_name):
+        marker = "_v"
+        if marker not in str(model_name):
+            return None
+        try:
+            return int(str(model_name).rsplit(marker, 1)[1])
+        except ValueError:
+            return None
+
+
     def _compute_single_batch_phase_inputs(self, model_name):
-        model_obj = self.model_chunk_dict.get(model_name)
-        if model_obj is None:
-            model_obj = self.vpp_chunk_dict.get(model_name)
-        if model_obj is None:
-            raise KeyError(f"Unknown model chunk: {model_name}")
+        model_obj = self._model_obj_for_chunk_name(model_name)
         cost_info = model_obj.get_cost_info()
 
-        p2p_time = 0.0
-        if self.strategy.pp_size > 1:
+        def _p2p_time(factor=1):
+            if self.strategy.pp_size <= 1 or factor <= 0:
+                return 0.0
             pp_comm_size = get_pp_p2p_comm_size(
                 self.strategy,
                 self.model_config.hidden_size,
                 self.dtype_to_element_size[self.strategy.dtype],
+            ) * max(1, int(factor))
+            return pipeline_parallel.pp_net_op_time(
+                self.system,
+                self.strategy,
+                pp_comm_size,
             )
-            p2p_time = self.system.compute_net_op_time("p2p", pp_comm_size, 2, net=self.strategy.pp_net)
+
+        input_p2p_time = _p2p_time(getattr(model_obj, "input_sequence_factor", 1))
+        output_p2p_time = _p2p_time(getattr(model_obj, "output_sequence_factor", 1))
 
         stage_key = self._chunk_stage_key(model_name)
-        if self.strategy.pp_size <= 1:
-            fwd_recv = fwd_send = bwd_recv = bwd_send = 0.0
-        elif stage_key == FIRST_CHUNK:
-            fwd_recv, fwd_send = 0.0, p2p_time
-            bwd_recv, bwd_send = p2p_time, 0.0
-        elif stage_key == LAST_CHUNK:
-            fwd_recv, fwd_send = p2p_time, 0.0
-            bwd_recv, bwd_send = 0.0, p2p_time
-        else:
-            fwd_recv = fwd_send = p2p_time
-            bwd_recv = bwd_send = p2p_time
+        offload_exposed_wait_ms = 0.0
+        offload_fwd_exposed_wait_ms = 0.0
+        if self._offload_timing_enabled_for_model(model_obj):
+            summary = self._estimate_single_batch_offload_timing(model_name)
+            offload_exposed_wait_ms = summary.get("bwd_exposed_wait_ms", summary["exposed_wait_ms"])
+            offload_fwd_exposed_wait_ms = summary.get("fwd_exposed_wait_ms", 0.0)
 
-        return {
-            "fwd_recv": fwd_recv,
-            "fwd_compute": cost_info.fwd_compute_time + cost_info.fwd_net_time,
-            "fwd_send": fwd_send,
-            "bwd_recv": bwd_recv,
-            "bwd_compute": (
-                cost_info.bwd_compute_time
-                + cost_info.bwd_net_time
-                + cost_info.recompute_compute_time
-                + cost_info.recompute_net_time
-            ),
-            "bwd_send": bwd_send,
-        }
+        phase = single_batch_phase_inputs(
+            cost_info,
+            pp_size=self.strategy.pp_size,
+            is_first_stage=stage_key == FIRST_CHUNK,
+            is_last_stage=stage_key == LAST_CHUNK,
+            input_p2p_time=input_p2p_time,
+            output_p2p_time=output_p2p_time,
+            offload_exposed_wait_ms=offload_exposed_wait_ms,
+            offload_fwd_exposed_wait_ms=offload_fwd_exposed_wait_ms,
+        )
+        if self.strategy.overlap_moe_expert_parallel_comm:
+            from simumax.core.ep_overlap_perf import ep_transfer_times
+            phase['ep_fwd_ms'], phase['ep_bwd_ms'] = ep_transfer_times(model_obj)
+        if self.strategy.wgrad_delay_enabled():
+            from simumax.core.gemm_backward import deferred_wgrad_specs
+
+            specs = list(reversed(deferred_wgrad_specs(model_obj, self.strategy)))
+            phase["deferred_fc1_wgrad_times"] = tuple(spec['duration_ms'] for spec in specs)
+            phase['deferred_fc1_h2d_times'] = tuple(spec.get('h2d_ms', 0.0) for spec in specs)
+        if self.strategy.pp_overlap_wgrad:
+            from simumax.core.gemm_backward import pp_wgrad_specs
+            phase['pp_wgrad_ms'] = sum(spec['duration_ms'] for spec in pp_wgrad_specs(model_obj, self.strategy))
+        return phase
 
     def _compute_single_batch_fwd_bwd_time(self, model_name, chunk = False):
             phase = self._compute_single_batch_phase_inputs(model_name)
-            fwd_chunk_time = phase["fwd_recv"] + phase["fwd_compute"] + phase["fwd_send"]
-            bwd_chunk_time = phase["bwd_recv"] + phase["bwd_compute"] + phase["bwd_send"]
-            return (fwd_chunk_time, bwd_chunk_time) if not chunk else fwd_chunk_time + bwd_chunk_time
+            return phase_fwd_bwd_time(phase, collapse=chunk)
     
     def _compute_pp_total_time(self):
+        if self.strategy.overlap_moe_expert_parallel_comm:
+            return self._compute_async_pp_schedule(overlap_wgrad=False)
+        baseline = self._compute_pp_total_time_without_wgrad_deferral()
+        if not self.strategy.wgrad_delay_enabled() and not self.strategy.pp_overlap_wgrad:
+            return baseline
+        # Compare the same coarse schedule with and without movable W. Keep
+        # existing PP baseline semantics; do not invoke the full simulator.
+        coarse = self._compute_async_pp_schedule(overlap_wgrad=False)
+        deferred = self._compute_async_pp_schedule(defer_wgrad=self.strategy.wgrad_delay_enabled())
+        return baseline + deferred - coarse
+
+    def _compute_pp_total_time_without_wgrad_deferral(self):
         vp_size = self._vp_size()
-        if vp_size > 1 and self.vpp_stage_chunk_names.get(FIRST_CHUNK):
-            if self.strategy.pp_comm_async:
-                raise RuntimeError(
-                    "analysis_cost() does not support async VPP perf timing yet; "
-                    "use pp_comm_async=False for perf timing or simulate() for async VPP traces"
-                )
+        validate_pp_schedule_support(self.strategy, vp_size)
+        if self.strategy.pp_size > 1 and self.strategy.pp_comm_async:
+            return self._compute_async_pp_schedule(overlap_wgrad=False)
+        if vp_size > 1 and self.pp_rank_vpp_chunk_names.get(0):
             return self._compute_interleaved_sync_schedule()
 
-        stage_phases = [self._compute_single_batch_phase_inputs(FIRST_CHUNK)]
-        has_middle_chunks = self.strategy.pp_size > 2
-        has_last_chunk = self.strategy.pp_size > 1
-        if has_middle_chunks:
-            stage_phases.extend([self._compute_single_batch_phase_inputs(MIDDLE_CHUNK)] * (self.strategy.pp_size - 2))
-        if has_last_chunk:
-            stage_phases.append(self._compute_single_batch_phase_inputs(LAST_CHUNK))
+        stage_phases = [
+            self._compute_single_batch_phase_inputs(chunk_name)
+            for _, chunk_name in self._iter_pp_rank_chunks()
+        ]
 
-        single_iter_time = self.calculate_1f1b_bubble(
+        single_iter_time = pp_1f1b_total_time(
             self.strategy.pp_size,
             self.strategy.micro_batch_num,
-            forward_times=[sum((spec["fwd_recv"], spec["fwd_compute"], spec["fwd_send"])) for spec in stage_phases],
-            backward_times=[sum((spec["bwd_recv"], spec["bwd_compute"], spec["bwd_send"])) for spec in stage_phases],
-            draw=False,
-            stage_phases=stage_phases,
+            stage_phases,
         )
         return single_iter_time
     
+    def _straggler_increase_ratio(self, *, enabled=None):
+        """Shared pipeline inflation for scalar perf and full simulator replay."""
+        if enabled is None:
+            enabled = self.strategy.enable_straggler_model
+        if not enabled:
+            return 1.0
+        effective_worker_count = get_effective_straggler_sample_count(
+            world_size=self.strategy.world_size,
+            num_per_node=self.system.num_per_node,
+            dp_size=self.strategy.dp_size,
+            edp_size=self.strategy.edp_size,
+        )
+        return estimate_straggler_increase_ratio(
+            effective_worker_count,
+            base_factor=getattr(self.strategy, "straggler_base_factor", None),
+        )
+
+    def _straggler_timing_reference(
+        self, pipeline_end_ms, iteration_time_ms, *, synchronization=None
+    ):
+        """Counterfactual on-time from one unscaled replay, preserving overlap.
+
+        At a common optimizer-entry synchronization, retain each rank's
+        unscaled gradient-finalize offset and re-evaluate the latest arrival.
+        Otherwise retain the aggregate exposed tail as a fallback. Neither
+        statistic reschedules the communication DAG or produces another trace.
+        """
+        if self.strategy.enable_straggler_model:
+            raise ValueError("Straggler reference requires an off replay")
+        if not 0 <= pipeline_end_ms <= iteration_time_ms:
+            raise ValueError("Expected 0 <= pipeline end <= iteration end")
+        ratio = self._straggler_increase_ratio(enabled=True)
+        tail = iteration_time_ms - pipeline_end_ms
+        reference = {
+            "straggler_ratio": ratio,
+            "pipeline_without_straggler_ms": pipeline_end_ms,
+            "unchanged_exposed_tail_ms": tail,
+            "estimated_iteration_time_ms": pipeline_end_ms * ratio + tail,
+            "basis": "off pipeline scaled by framework ratio + unchanged off exposed tail",
+        }
+        if synchronization and synchronization["common_completion"]:
+            participants = synchronization["participants"]
+            sync_end = synchronization["end_ms"]
+            if not participants or not pipeline_end_ms <= sync_end <= iteration_time_ms:
+                raise ValueError("Invalid optimizer-entry synchronization boundary")
+            arrival = max(
+                row["pipeline_end_ms"] * ratio + row["gradient_finalize_ms"]
+                for row in participants
+            )
+            sync_reference = arrival + synchronization["service_ms"]
+            post_sync = iteration_time_ms - sync_end
+            reference.update(
+                synchronization_end_reference_ms=sync_reference,
+                unchanged_post_sync_optimizer_ms=post_sync,
+                estimated_iteration_time_ms=sync_reference + post_sync,
+                basis=("latest rank arrival after scaling its pipeline only; "
+                       "unchanged gradient-finalize, sync service and post-sync tail"),
+            )
+        return reference
+
     def _analysis_single_iter_cost_impl(self):
         # we construct the result in the following hierarchy:
         # first level: useful FlopS、mfu、all FlopS、throughput、duration_per_iter
@@ -2726,9 +2019,7 @@ class PerfLLM(PerfBase):
         # third level-0:  compute time = fwd time + recom_time + bwd_time + optim update time
         # third level-1:  comm_time_: tp_time(tp_time、tp_time_can_overlap) + pp_time
         all_result = {}
-        single_batch_cost = self._analysis_single_batch_cost_impl(
-            enable_recompute=self.strategy.enable_recompute, model_name = FIRST_CHUNK
-        )
+        single_batch_cost = self._analysis_single_batch_cost_impl(model_name=FIRST_CHUNK)
         # 1.comm_result： dp_time + fwd/bwd/recompute net time + pp_time
         gbs_comm_in_first_stage = self._analysis_gbs_comm_time(single_batch_cost, model_name = FIRST_CHUNK)
         # 2.compute result: 
@@ -2740,15 +2031,17 @@ class PerfLLM(PerfBase):
         chunk_time = self._compute_single_batch_fwd_bwd_time(FIRST_CHUNK, chunk=True)
         if self.strategy.pp_size > 1:
             single_batch_cost = self._analysis_single_batch_cost_impl(
-                    enable_recompute=self.strategy.enable_recompute, model_name=LAST_CHUNK
-                )
+                model_name=self._pp_rank_chunk_name(self.strategy.pp_size - 1),
+            )
             gbs_comm_result_in_last_stage = self._analysis_gbs_comm_time(
-                single_batch_cost, model_name=LAST_CHUNK
+                single_batch_cost, model_name=self._pp_rank_chunk_name(self.strategy.pp_size - 1)
             )
             gbs_compute_result_in_last_stage = self._analysis_gbs_compute_time(
-                single_batch_cost, model_name=LAST_CHUNK
+                single_batch_cost, model_name=self._pp_rank_chunk_name(self.strategy.pp_size - 1)
             )
-            chunk_time_lstage = self._compute_single_batch_fwd_bwd_time(LAST_CHUNK, chunk=True)
+            chunk_time_lstage = self._compute_single_batch_fwd_bwd_time(
+                self._pp_rank_chunk_name(self.strategy.pp_size - 1), chunk=True
+            )
         
         breakdown_result = {}
         breakdown_result["fwd_compute_time"] = gbs_compute_cost_in_first_stage["fwd_compute_time"]
@@ -2785,7 +2078,7 @@ class PerfLLM(PerfBase):
                 "dp_comm_exposed_time"
             ]
             
-            if self.strategy.pp_size > 2:
+            if self.strategy.pp_size > 2 and MIDDLE_CHUNK in self.model_chunk_dict:
                 chunk_time_middle_stage = self._compute_single_batch_fwd_bwd_time(MIDDLE_CHUNK, chunk=True)
             else:
                 chunk_time_middle_stage = 0
@@ -2797,54 +2090,74 @@ class PerfLLM(PerfBase):
 
         # ------------------------- SUMMRY -------------------------
         pp_size = self.strategy.pp_size
-        dense_param_numel = self.model_chunk_dict[FIRST_CHUNK]._model_info.weight_numel + (
-                            self.model_chunk_dict[MIDDLE_CHUNK]._model_info.weight_numel if pp_size > 2 else 0
-                        ) * (pp_size - 2) + (
-                            self.model_chunk_dict[LAST_CHUNK]._model_info.weight_numel if pp_size > 1 else 0
-                        )
-        moe_param_numel = self.model_chunk_dict[FIRST_CHUNK]._model_info.moe_weight_numel + (
-                            self.model_chunk_dict[MIDDLE_CHUNK]._model_info.moe_weight_numel if pp_size > 2 else 0
-                        ) * (pp_size - 2) + (
-                            self.model_chunk_dict[LAST_CHUNK]._model_info.moe_weight_numel if pp_size > 1 else 0
-                        )
+        if self._vp_size() > 1 and self.pp_rank_vpp_chunk_names:
+            dense_param_numel = sum(
+                self._model_info_for_stage_accounting(
+                    self._pp_rank_chunk_name(pp_rank),
+                    pp_rank=pp_rank,
+                ).weight_numel
+                for pp_rank in range(self.strategy.pp_size)
+            )
+            moe_param_numel = sum(
+                self._model_info_for_stage_accounting(
+                    self._pp_rank_chunk_name(pp_rank),
+                    pp_rank=pp_rank,
+                ).moe_weight_numel
+                for pp_rank in range(self.strategy.pp_size)
+            )
+        else:
+            dense_param_numel = sum(
+                self.model_chunk_dict[chunk_name]._model_info.weight_numel
+                * len(self.chunk_stage_ranks.get(chunk_name, [chunk_name]))
+                for chunk_name in self.model_chunk_dict
+            )
+            moe_param_numel = sum(
+                self.model_chunk_dict[chunk_name]._model_info.moe_weight_numel
+                * len(self.chunk_stage_ranks.get(chunk_name, [chunk_name]))
+                for chunk_name in self.model_chunk_dict
+            )
         
-        def get_dp_and_optim(model_chunk):
-            t = self._compute_dp_time(model_chunk)['dp_comm_exposed_time']
-            t += self._compute_optim_time(model_chunk)['optim_exposed_time']
-            return t
         single_iter_time_no_dp_opim = self._compute_pp_total_time() # (mbc * chunk_time + bubble_time) 
 
         # Straggler modeling is applied at machine granularity: GPUs within one
         # node are assumed stable, while node-to-node runtime may fluctuate.
         # The effective sample count is capped by the number of nodes and the
         # active dense-/expert-DP replica counts.
-        dp = self.strategy.dp_size
-        edp = self.strategy.edp_size
-        if self.strategy.enable_straggler_model:
-            effective_worker_count = get_effective_straggler_sample_count(
-                world_size=self.strategy.world_size,
-                num_per_node=self.system.num_per_node,
-                dp_size=dp,
-                edp_size=edp,
+        increase_ratio = self._straggler_increase_ratio()
+        pp_time_without_straggler = single_iter_time_no_dp_opim
+        pp_time_with_straggler = increase_ratio * pp_time_without_straggler
+        dp_results = [
+            (
+                self._compute_dp_time(chunk_name, pp_rank=pp_rank),
+                self._compute_optim_time(chunk_name, pp_rank=pp_rank),
             )
-            increase_ratio = estimate_straggler_increase_ratio(effective_worker_count)
-        else:
-            increase_ratio = 1.0
-        single_iter_time_no_dp_opim = increase_ratio*single_iter_time_no_dp_opim # (mbc * chunk_time + bubble_time) * increase_ratio
-        
-        duration_times = [single_iter_time_no_dp_opim + get_dp_and_optim(FIRST_CHUNK)]
-        duration_times.append(single_iter_time_no_dp_opim + get_dp_and_optim(MIDDLE_CHUNK)) if self.strategy.pp_size > 2 else 0
-        duration_times.append(single_iter_time_no_dp_opim + get_dp_and_optim(LAST_CHUNK)) if self.strategy.pp_size > 1 else 0
+            for pp_rank, chunk_name in self._iter_pp_rank_chunks()
+        ]
+        dp_optim_times = [dp_optim_exposed_time(*r) for r in dp_results]
+        if uses_layer_wise_sharding(self.strategy):
+            # Every stage joins the world grad-norm all-reduce after its grad
+            # sync, then steps and gathers its parameters independently.
+            dp_optim_times = [
+                max(dp["grad_sync_time"] for dp, _ in dp_results)
+                + max(optim["optim_exposed_time"] + dp["param_sync_time"] for dp, optim in dp_results)
+            ] * len(dp_results)
+        duration_times = stage_duration_times(
+            pp_time_with_straggler,
+            dp_optim_times,
+        )
 
         final_duration_time_per_iter = max(duration_times)
         all_tokens_per_iter = self.strategy.seq_len * self.strategy.global_batch_size
-        
-        theory_flops_per_token = self.model_config.flops_per_token(context_seq_len=self.strategy.seq_len, with_attn=True)
-        theory_flops = self.model_config.flops_per_token(context_seq_len=self.strategy.seq_len, with_attn=True) * all_tokens_per_iter //  self.strategy.world_size
-        TGS = all_tokens_per_iter/(final_duration_time_per_iter/1000)/self.strategy.world_size
-        TFLOPS = theory_flops / (final_duration_time_per_iter/1000)/1e12
-        TFLOPS_PER_TOKEN = theory_flops_per_token / (final_duration_time_per_iter/1000)/1e12
-        new_mfu_6nd_with_attn = TFLOPS / self.system.accelerator.op["default"].tflops
+        throughput_result = throughput_metrics(
+            all_tokens_per_iter=all_tokens_per_iter,
+            duration_time_per_iter=final_duration_time_per_iter,
+            world_size=self.strategy.world_size,
+            theory_flops_per_token=self.model_config.flops_per_token(
+                context_seq_len=self.strategy.seq_len,
+                with_attn=True,
+            ),
+            accelerator_tflops=self.system.accelerator.op["default"].tflops,
+        )
         
         mbc = self.strategy.micro_batch_num
         all_result["comm_details"] = gbs_comm_in_first_stage
@@ -2853,63 +2166,139 @@ class PerfLLM(PerfBase):
         all_result["all_tokens_per_iter"] = all_tokens_per_iter
         all_result['straggle_ratio'] = increase_ratio
 
-        def format_chunk_time(model_chunk, chunk_time, duration_time):
-            return {
-                model_chunk:{
-                    'duration_time(chunk_timexmbc+dp_optim+bubble)': duration_time,
-                    'chunk_time(fwd+bwd)':chunk_time,
-                    'dp_and_optim_time': get_dp_and_optim(model_chunk),
-                    'bubble_time': single_iter_time_no_dp_opim/increase_ratio - mbc*(chunk_time),
-                    'straggler_time': single_iter_time_no_dp_opim *(increase_ratio - 1)/increase_ratio,
-                }
-            }
-        all_result['all_chunk_times'] = format_chunk_time(FIRST_CHUNK, chunk_time, duration_times[0])
-        all_result['all_chunk_times'].update(format_chunk_time(MIDDLE_CHUNK, chunk_time_middle_stage, duration_times[1]) if pp_size > 2 else {})
-        all_result['all_chunk_times'].update(format_chunk_time(LAST_CHUNK, chunk_time_lstage, duration_times[-1]) if pp_size > 1 else {})
+        if self._uses_legacy_stage_result_keys():
+            all_result['all_chunk_times'] = chunk_time_summary(
+                key=FIRST_CHUNK,
+                chunk_time=chunk_time,
+                duration_time=duration_times[0],
+                dp_optim_time=dp_optim_times[0],
+                pp_time_without_straggler=pp_time_without_straggler,
+                pp_time_with_straggler=pp_time_with_straggler,
+                micro_batch_num=mbc,
+                straggle_ratio=increase_ratio,
+            )
+            all_result['all_chunk_times'].update(
+                chunk_time_summary(
+                    key=MIDDLE_CHUNK,
+                    chunk_time=chunk_time_middle_stage,
+                    duration_time=duration_times[1],
+                    dp_optim_time=dp_optim_times[1],
+                    pp_time_without_straggler=pp_time_without_straggler,
+                    pp_time_with_straggler=pp_time_with_straggler,
+                    micro_batch_num=mbc,
+                    straggle_ratio=increase_ratio,
+                )
+                if pp_size > 2 else {}
+            )
+            all_result['all_chunk_times'].update(
+                chunk_time_summary(
+                    key=self._pp_rank_chunk_name(pp_size - 1),
+                    chunk_time=chunk_time_lstage,
+                    duration_time=duration_times[-1],
+                    dp_optim_time=dp_optim_times[-1],
+                    pp_time_without_straggler=pp_time_without_straggler,
+                    pp_time_with_straggler=pp_time_with_straggler,
+                    micro_batch_num=mbc,
+                    straggle_ratio=increase_ratio,
+                )
+                if pp_size > 1 else {}
+            )
+        else:
+            all_result['all_chunk_times'] = {}
+            for pp_rank, chunk_name in self._iter_pp_rank_chunks():
+                stage_key = self._vpp_stage_result_key(pp_rank)
+                stage_chunk_time = self._compute_single_batch_fwd_bwd_time(chunk_name, chunk=True)
+                all_result['all_chunk_times'].update(
+                    chunk_time_summary(
+                        key=stage_key,
+                        chunk_time=stage_chunk_time,
+                        duration_time=duration_times[pp_rank],
+                        dp_optim_time=dp_optim_times[pp_rank],
+                        pp_time_without_straggler=pp_time_without_straggler,
+                        pp_time_with_straggler=pp_time_with_straggler,
+                        micro_batch_num=mbc,
+                        straggle_ratio=increase_ratio,
+                    )
+                )
+        if self._has_offload_timing_enabled_chunks():
+            all_result["offload_timing"] = self.analysis_offload_timing(
+                include_details=False
+            )
 
         all_result.update({
-            'duration_time_per_iter': final_duration_time_per_iter,
-            'throughput_per_accelerator': TGS,
-            'throughput per GPU (TFLOP/s/GPU)': TFLOPS,
-            'throughput per GPU per token (TFLOP/s/GPU/token)': TFLOPS_PER_TOKEN,
-            'mfu_6nd_with_attn': new_mfu_6nd_with_attn,
-            'mfu':new_mfu_6nd_with_attn,
-            'moe_param_numel': f'{moe_param_numel/1e9:.2f}B',
+            key: value
+            for key, value in throughput_result.items()
+            if key != "theory_flops"
         })
+        all_result.update(
+            parameter_numel_summary(
+                dense_param_numel=dense_param_numel,
+                moe_param_numel=moe_param_numel,
+                model_type=self.model_config.model_type,
+                topk=self.model_config.topk,
+                expert_num=self.model_config.expert_num,
+            )
+        )
         all_result['flops_info'] = {
-            'theory_flops': theory_flops,
+            'theory_flops': throughput_result["theory_flops"],
             # 'theory_flops_per_token': theory_flops_per_token,
             'model_flops': model_flops,
         }
-
-        all_result['param_numel_info'] = {
-            "dense" : f'{dense_param_numel/1e9:.2f}B',
-            "moe"    : f'{moe_param_numel/1e9:.2f}B',
-            "all"    : f'{(dense_param_numel+moe_param_numel)/1e9:.2f}B',
-        }
-
-        if self.model_config.model_type == 'moe':
-            activaton_params_numel = dense_param_numel + moe_param_numel * (self.model_config.topk / self.model_config.expert_num)
-            activaton_ratio = activaton_params_numel/(dense_param_numel+moe_param_numel)
-            all_result['param_numel_info'].update({
-                    "activations" : f'{activaton_params_numel/1e9:.2f}B',
-                    "activations_ratio" : f'{activaton_ratio*100:.2f}%',
-                }
-            )
-        else:
-            all_result['param_numel_info'].update({
-                    "activations" : all_result['param_numel_info']['all'],
-                    "activations_ratio" : f'{100:.2f}%',
-                }
-            )
         
         # convert to format
+        skipped_counts = {}
+        if self.strategy.offload_deepep_no_overlap:
+            skipped_counts = {name: summary["runtime_skipped_groups"]
+                              for name, summary in all_result.get("offload_timing", {}).get(
+                                  "per_microbatch_by_chunk", {}).items()}
         convert_final_result_to_human_format(all_result)
+        # "runtime" in this legacy count key must not turn it into milliseconds.
+        for name, count in skipped_counts.items():
+            all_result["offload_timing"]["per_microbatch_by_chunk"][name][
+                "runtime_skipped_groups"] = count
         return all_result
 
     def analysis_cost(self):
-        result = self._analysis_single_iter_cost_impl()
+        validate_pp_schedule_support(self.strategy, self._vp_size())
+        previous_cache = getattr(self, "_offload_timing_cache", None)
+        self._offload_timing_cache = {}
+        try:
+            result = self._analysis_single_iter_cost_impl()
+        finally:
+            self._offload_timing_cache = previous_cache
         return Result(result)
+
+    def get_module_overlap_schedule_records(self, model_name=None):
+        if model_name is not None:
+            model_obj = self.model_chunk_dict.get(model_name)
+            if model_obj is None:
+                model_obj = self.vpp_chunk_dict.get(model_name)
+            if model_obj is None:
+                raise KeyError(f"Unknown model chunk: {model_name}")
+            return model_obj.get_overlap_schedule_records()
+
+        records = {}
+        for chunk_name, model_obj in self.model_chunk_dict.items():
+            chunk_records = model_obj.get_overlap_schedule_records()
+            if chunk_records:
+                records[chunk_name] = chunk_records
+        for chunk_name, model_obj in self.vpp_chunk_dict.items():
+            chunk_records = model_obj.get_overlap_schedule_records()
+            if chunk_records:
+                records[chunk_name] = chunk_records
+        return records
+
+    def export_module_overlap_schedule_records(self, output_json_path, model_name=None):
+        output_dir = os.path.dirname(str(output_json_path))
+        if output_dir:
+            os.makedirs(output_dir, exist_ok=True)
+        payload = {
+            "model_name": model_name,
+            "records": self.get_module_overlap_schedule_records(model_name=model_name),
+        }
+        with open(output_json_path, "w", encoding="utf-8") as file:
+            json.dump(payload, file, indent=2)
+        return output_json_path
 
     def analysis_gemm_costs(self):
         def merge_gemm_costs(gemm_costs1, gemm_costs2):
@@ -2917,14 +2306,13 @@ class PerfLLM(PerfBase):
                 gemm_costs1[key].extend(gemm_costs2[key])
             return gemm_costs1
 
-        gemm_costs = self.model_chunk_dict['first_stage_chunk'].get_all_gemm_cost_info()
-        if self.strategy.pp_size > 1:
-            last_gemm_costs = self.model_chunk_dict['last_stage_chunk'].get_all_gemm_cost_info()
-            gemm_costs = merge_gemm_costs(gemm_costs, last_gemm_costs)
-        if self.strategy.pp_size > 2:
-            middle_gemm_costs = self.model_chunk_dict['middle_stage_chunk'].get_all_gemm_cost_info() 
-            for _ in range(self.strategy.pp_size -2):
-                gemm_costs = merge_gemm_costs(gemm_costs, middle_gemm_costs)
+        first_chunk = self._pp_rank_chunk_name(0)
+        gemm_costs = collect_all_gemm_cost_info(self.model_chunk_dict[first_chunk])
+        for pp_rank, chunk_name in self._iter_pp_rank_chunks():
+            if pp_rank == 0:
+                continue
+            stage_gemm_costs = collect_all_gemm_cost_info(self.model_chunk_dict[chunk_name])
+            gemm_costs = merge_gemm_costs(gemm_costs, stage_gemm_costs)
         return gemm_costs
     
     def analysis_op_info(self):
@@ -2932,122 +2320,208 @@ class PerfLLM(PerfBase):
         """
         op_infos = {}
         for key in self.model_chunk_dict:
-            op_infos[key] = self.model_chunk_dict[key].get_all_gemm_cost_info()
+            op_infos[key] = collect_all_gemm_cost_info(self.model_chunk_dict[key])
         return op_infos
+
+    def analysis_tensor_modeling_coverage(self):
+        chunks = {}
+        total = 0
+        activation = 0
+        compute = 0
+        full = 0
+        records = []
+        missing = []
+        chunk_items = list(self.model_chunk_dict.items()) + list(
+            self.vpp_chunk_dict.items()
+        )
+        for chunk_name, model_obj in chunk_items:
+            if not hasattr(model_obj, "get_tensor_modeling_coverage_summary"):
+                chunk_summary = {
+                    "available": False,
+                    "total": 0,
+                    "activation": 0,
+                    "compute": 0,
+                    "full": 0,
+                    "records": [],
+                    "missing": [],
+                }
+                chunks[chunk_name] = chunk_summary
+                continue
+
+            chunk_summary = deepcopy(model_obj.get_tensor_modeling_coverage_summary())
+            chunk_summary["available"] = True
+            chunks[chunk_name] = chunk_summary
+
+            total += chunk_summary["total"]
+            activation += chunk_summary["activation"]
+            compute += chunk_summary["compute"]
+            full += chunk_summary["full"]
+            for record in chunk_summary.get("records", []):
+                item = deepcopy(record)
+                item["chunk"] = chunk_name
+                records.append(item)
+            for record in chunk_summary["missing"]:
+                item = deepcopy(record)
+                item["chunk"] = chunk_name
+                missing.append(item)
+
+        return Result(
+            {
+                "chunks": chunks,
+                "total": total,
+                "activation": activation,
+                "compute": compute,
+                "full": full,
+                "records": records,
+                "missing": missing,
+            }
+        )
+
+    def analysis_tensor_modeling_late_stage_status(self):
+        """Expose migration-only tensor-modeling parity status for debugging."""
+        records = [
+            deepcopy(record)
+            for record in self.strategy.tensor_modeling_late_stage_status()
+        ]
+        active = [record for record in records if record["active"]]
+        default_flip_blockers = [
+            record
+            for record in active
+            if record["default_flip_blocker"]
+        ]
+        strict_coverage_blockers = [
+            record
+            for record in active
+            if not record["strict_coverage_supported"]
+        ]
+        return Result(
+            {
+                "records": records,
+                "active": active,
+                "default_flip_blockers": default_flip_blockers,
+                "strict_coverage_blockers": strict_coverage_blockers,
+                "default_flip_ready": len(default_flip_blockers) == 0,
+                "strict_coverage_ready": len(strict_coverage_blockers) == 0,
+            }
+        )
     
     def _run(self):
         if self._chunk_profile_cache_enabled() and len(self._prepared_chunk_names) == len(self.model_chunk_dict):
             return
         # Fake first stage input
 
-        input_info_first_stage = InputOutputInfo(
-            tensors=[
-                TensorSize(
-                    shape=(self.strategy.micro_batch_size, self.strategy.seq_len//self.strategy.cp_size)
-                )
-            ]
+        input_tensor_first_stage = TensorSize(
+            shape=(
+                self.strategy.micro_batch_size,
+                self.strategy.seq_len // self.strategy.cp_size,
+            )
         )
-        self.path_debug_context = PathDebugContext(
-            point_datas={},
-            point_datas_with_recomp={},
-            target_point=self.debug_points,
-            path_list=[],
+        seq_len_hidden = (
+            self.strategy.seq_len // self.strategy.tp_size
+            if self.strategy.enable_sequence_parallel
+            else self.strategy.seq_len
         )
-        _ = self.model_chunk_dict[FIRST_CHUNK](
-            input_info_first_stage, self.path_debug_context
+        input_tensor_hidden_stage = TensorSize(
+            shape=(
+                self.strategy.micro_batch_size,
+                seq_len_hidden // self.strategy.cp_size,
+                self.model_config.hidden_size,
+            )
         )
-        self.pp_state_peak_point[FIRST_CHUNK] = self.model_chunk_dict[FIRST_CHUNK].compute_activations()
-        if self.strategy.pp_size > 2:
-            seq_len = (
-                self.strategy.seq_len // self.strategy.tp_size
-                if self.strategy.enable_sequence_parallel
-                else self.strategy.seq_len
+
+        def _hidden_input_for_model(model_obj):
+            factor = max(1, int(getattr(model_obj, "input_sequence_factor", 1)))
+            if factor == 1:
+                return input_tensor_hidden_stage
+            return input_tensor_hidden_stage.new_with_dim(
+                1,
+                input_tensor_hidden_stage.size(1) * factor,
             )
-            input_info_last_stage = InputOutputInfo(
-                tensors=[
-                    TensorSize(
-                        shape=(
-                            self.strategy.micro_batch_size,
-                            seq_len//self.strategy.cp_size,
-                            self.model_config.hidden_size,
-                        )
-                    )
-                ]
+
+        for chunk_name in self._ordered_model_chunk_names():
+            model_chunk = self.model_chunk_dict[chunk_name]
+            target_point = []
+            if chunk_name == FIRST_CHUNK:
+                target_point = self.debug_points
+            elif chunk_name == LAST_CHUNK:
+                target_point = self.debug_points_last_stage
+            input_tensor = (
+                input_tensor_first_stage
+                if model_chunk.preprocess
+                else _hidden_input_for_model(model_chunk)
             )
-            self.path_debug_context_last_stage = PathDebugContext(
-                point_datas={},
-                point_datas_with_recomp={},
-                # target_point=self.debug_points_last_stage,
-                path_list=[],
+            context_attr = None
+            if chunk_name == FIRST_CHUNK:
+                context_attr = "path_debug_context"
+            elif chunk_name == LAST_CHUNK:
+                context_attr = "path_debug_context_last_stage"
+            self._run_model_forward_for_profile(
+                model_chunk,
+                input_tensor,
+                target_point=target_point,
+                context_attr=context_attr,
             )
-            _ = self.model_chunk_dict[MIDDLE_CHUNK](
-                input_info_last_stage, self.path_debug_context_last_stage
-            )    
-            self.pp_state_peak_point[MIDDLE_CHUNK] = self.model_chunk_dict[MIDDLE_CHUNK].compute_activations()
-        if self.strategy.pp_size > 1:
-            seq_len = (
-                self.strategy.seq_len // self.strategy.tp_size
-                if self.strategy.enable_sequence_parallel
-                else self.strategy.seq_len
-            )
-            input_info_last_stage = InputOutputInfo(
-                tensors=[
-                    TensorSize(
-                        shape=(
-                            self.strategy.micro_batch_size,
-                            seq_len // self.strategy.cp_size,
-                            self.model_config.hidden_size,
-                        )
-                    )
-                ]
-            )
-            self.path_debug_context_last_stage = PathDebugContext(
-                point_datas={},
-                point_datas_with_recomp={},
-                target_point=self.debug_points_last_stage,
-                path_list=[],
-            )
-            _ = self.model_chunk_dict[LAST_CHUNK](
-                input_info_last_stage, self.path_debug_context_last_stage
-            )    
-            self.pp_state_peak_point[LAST_CHUNK] = self.model_chunk_dict[LAST_CHUNK].compute_activations()
+            self.pp_state_peak_point[chunk_name] = compute_model_activations(model_chunk)
 
         # Run interleaving virtual chunks to materialize cost_info for timing analysis.
         if self._vp_size() > 1 and self.vpp_chunk_dict:
-            input_info_first_stage_vpp = InputOutputInfo(
-                tensors=[
-                    TensorSize(
-                        shape=(self.strategy.micro_batch_size, self.strategy.seq_len // self.strategy.cp_size)
-                    )
-                ]
+            input_tensor_first_stage_vpp = TensorSize(
+                shape=(
+                    self.strategy.micro_batch_size,
+                    self.strategy.seq_len // self.strategy.cp_size,
+                )
             )
             seq_len_hidden = (
                 self.strategy.seq_len // self.strategy.tp_size
                 if self.strategy.enable_sequence_parallel
                 else self.strategy.seq_len
             )
-            input_info_hidden_stage_vpp = InputOutputInfo(
-                tensors=[
-                    TensorSize(
-                        shape=(
-                            self.strategy.micro_batch_size,
-                            seq_len_hidden // self.strategy.cp_size,
-                            self.model_config.hidden_size,
-                        )
-                    )
-                ]
+            input_tensor_hidden_stage_vpp = TensorSize(
+                shape=(
+                    self.strategy.micro_batch_size,
+                    seq_len_hidden // self.strategy.cp_size,
+                    self.model_config.hidden_size,
+                )
             )
-            for stage_key, chunk_names in self.vpp_stage_chunk_names.items():
-                for chunk_name in chunk_names:
-                    vpp_chunk = self.vpp_chunk_dict[chunk_name]
-                    if vpp_chunk.preprocess:
-                        _ = vpp_chunk(input_info_first_stage_vpp, PathDebugContext(point_datas={}, point_datas_with_recomp={}, target_point=[], path_list=[]))
-                    else:
-                        _ = vpp_chunk(input_info_hidden_stage_vpp, PathDebugContext(point_datas={}, point_datas_with_recomp={}, target_point=[], path_list=[]))
-                    self.pp_state_peak_point[chunk_name] = vpp_chunk.compute_activations()
+
+            def _hidden_input_for_vpp_model(model_obj):
+                factor = max(1, int(getattr(model_obj, "input_sequence_factor", 1)))
+                if factor == 1:
+                    return input_tensor_hidden_stage_vpp
+                return input_tensor_hidden_stage_vpp.new_with_dim(
+                    1,
+                    input_tensor_hidden_stage_vpp.size(1) * factor,
+                )
+
+            vpp_names = []
+            for pp_rank in range(self.strategy.pp_size):
+                for chunk_name in self.pp_rank_vpp_chunk_names.get(pp_rank, []):
+                    if chunk_name not in vpp_names:
+                        vpp_names.append(chunk_name)
+            for chunk_name in vpp_names:
+                vpp_chunk = self.vpp_chunk_dict[chunk_name]
+                if vpp_chunk.preprocess:
+                    self._run_model_forward_for_profile(
+                        vpp_chunk,
+                        input_tensor_first_stage_vpp,
+                    )
+                else:
+                    self._run_model_forward_for_profile(
+                        vpp_chunk,
+                        _hidden_input_for_vpp_model(vpp_chunk),
+                    )
+                self.pp_state_peak_point[chunk_name] = compute_model_activations(vpp_chunk)
 
     def get_pp_stage_peak_mem(self, mem_result, peak_mem_key, toG:bool = False):
-        assert peak_mem_key in ["peak_mem_with_reserved", "peak_mem"], f"peak_mem_key should be in ['peak_mem_with_reserved', 'peak_mem'] but got {peak_mem_key}"
+        valid_peak_keys = [
+            "peak_mem",
+            "peak_mem_with_reserved",
+            "cumulative_peak_mem",
+            "cumulative_peak_mem_with_reserved",
+        ]
+        assert peak_mem_key in valid_peak_keys, (
+            f"peak_mem_key should be in {valid_peak_keys} but got {peak_mem_key}"
+        )
         if isinstance(mem_result, Result):
             mem_result = mem_result.data
         pp_size = self.strategy.pp_size
@@ -3211,61 +2685,10 @@ class PerfLLM(PerfBase):
         return perf
     
     def search_best_selective_recompute(self, use_reserved_memory, gmi_error, best_mfu=None, all_search_result = None, save_path = None):
-        if self.strategy.megatron_recompute:
-            raise NotImplementedError(
-                "search does not support megatron_recompute yet; "
-                "please evaluate megatron_recompute strategies explicitly"
-            )
-        self.strategy.recompute_granularity = "selective_recompute"
-        accelerator_mem_gbytes = self.system.accelerator.mem_gbs  - gmi_error # gmi has 6 GB error
-
-        PEAK_MEM_KEY = "peak_mem_with_reserved" if use_reserved_memory else "peak_mem"
-        from itertools import product
-        best_strategy = {}
-        params = ['attn_recompute', 'mla_rms_recompute', 'mlp_recompute', 'mlp_rms_recompute']
-        combinations = [dict(zip(params, combo)) for combo in product([False, True], repeat=4)]
-        combinations = [
-            {
-                'mla_rms_recompute': True,
-                'attn_recompute': True,
-                'mlp_rms_recompute': True,
-                'mlp_recompute': True,
-            },
-            {
-                'mla_rms_recompute': True,
-                'attn_recompute': True,
-                'mlp_rms_recompute': False,
-                'mlp_recompute': False,
-            },
-            {
-                'mla_rms_recompute': False,
-                'attn_recompute': False,
-                'mlp_rms_recompute': True,
-                'mlp_recompute': True,
-            },
-        ]
-        for recompute_params in combinations:
-            self.strategy.attn_recompute = recompute_params['attn_recompute']
-            self.strategy.mla_rms_recompute = recompute_params['mla_rms_recompute']
-            self.strategy.mlp_recompute = recompute_params['mlp_recompute']
-            self.strategy.mlp_rms_recompute = recompute_params['mlp_rms_recompute']
-
-            self.run_estimate()
-            mem_result = self.analysis_mem()
-            cost_result = self.analysis_cost()
-            peak_mem_list = self.get_pp_stage_peak_mem(mem_result, PEAK_MEM_KEY, toG=True)
-            peak_cached_mem_gbytes = max(peak_mem_list.values())
-            if peak_cached_mem_gbytes <= accelerator_mem_gbytes:
-                cur_perf = self.dump_paralism_and_recompute_bw_perf(mem_result, cost_result)
-                if cur_perf['mfu'] > best_mfu:
-                    best_mfu = cur_perf['mfu']
-                    best_strategy = cur_perf
-                    self.log_available_strategy(cost_result.data['mfu'], peak_cached_mem_gbytes)
-                    if save_path is not None:
-                        self._dump_memory_and_cost(mem_result, cost_result, save_path)
-                if all_search_result is not None:
-                    merge_dict(cur_perf, all_search_result)
-        return best_strategy
+        raise NotImplementedError(
+            "legacy selective recompute search is no longer supported; "
+            "evaluate megatron_recompute strategies explicitly"
+        )
 
     def search_best_recompute_layer_num(self, 
                                         layer_num, 
@@ -3362,7 +2785,7 @@ class PerfLLM(PerfBase):
                                                  ep_search_list:List = None,
                                                  pp_search_list:List = None,
                                                  use_etp:bool = False,
-                                                 recompute_search_type:str = ['no_recompute', 'full_block', 'selective_recompute'],
+                                                 recompute_search_type:str = None,
                                                  use_reserved_memory: bool = True,
                                                  dump_path:str=None,
                                                  verbose: bool = True):
@@ -3390,8 +2813,17 @@ class PerfLLM(PerfBase):
         # tp: 1 2 4 8
         # ep: 1 2 4 8
         # 且 layer num整除
+        if recompute_search_type is None:
+            recompute_search_type = ["no_recompute"]
         if not isinstance(recompute_search_type, list):
             recompute_search_type = [recompute_search_type]
+
+        for mode in recompute_search_type:
+            if mode != "no_recompute":
+                raise NotImplementedError(
+                    f"recompute search mode {mode!r} is no longer supported; "
+                    "evaluate megatron_recompute strategies explicitly"
+                )
 
         layer_num = self.model_config.layer_num
         if tp_search_list is None:
@@ -3427,13 +2859,24 @@ class PerfLLM(PerfBase):
                 num_layers_in_last_pipeline_stage
             )
 
+            candidate_strategy.enable_recompute = False
+            candidate_strategy.recompute_granularity = None
+            candidate_strategy.recompute_layer_num = 0
+            candidate_strategy.recompute_method = None
+            if world_size % candidate_strategy.shard_size:
+                return None
+            batch_divisor = candidate_strategy.dp_size * micro_batch_size
+            if batch_divisor <= 0 or global_batch_size % batch_divisor:
+                return None
+            candidate_strategy.micro_batch_size = micro_batch_size
+            candidate_strategy.micro_batch_num = global_batch_size // batch_divisor
             origin_strategy = self.strategy
             try:
                 candidate_strategy.sanity_check()
                 self.strategy = candidate_strategy
                 self._cross_sanity_check()
                 return candidate_strategy
-            except (AssertionError, ValueError, ZeroDivisionError) as exc:
+            except (AssertionError, ValueError, NotImplementedError) as exc:
                 if verbose:
                     print(
                         "skip invalid strategy by sanity_check:",
@@ -3467,7 +2910,11 @@ class PerfLLM(PerfBase):
             print(f"Start search strategy for world_size={world_size}, model_type={self.model_config.model_type}, model_name={self.model_config.model_name}, system={self.system.sys_name}")
             print(f"- tp_search_list={tp_search_list}, ep_search_list={ep_search_list}, pp_search_list={pp_search_list}")
             print(f"- layer_num={layer_num}")
-            print(f"- moe_pad_expert_input_to_capacity={self.model_config.moe_pad_expert_input_to_capacity}")
+            print(
+                "- moe_pad_expert_input_to_capacity="
+                f"{self.model_config.moe_pad_expert_input_to_capacity} "
+                "(compat only; routed-token shapes use balanced capacity)"
+            )
             print(f"- capacity={self.model_config.capacity}")
         
         global_best_mfu = -1
@@ -3507,47 +2954,13 @@ class PerfLLM(PerfBase):
                                         self.strategy.recompute_granularity = None
                                         self.strategy.recompute_layer_num = 0
                                         ori_variance_status = self.strategy.recompute_variance
-                                        self.strategy.recompute_variance = True
+                                        self.strategy.recompute_variance = False
                                         search_best_strategy = self.search_best_strategy_no_recompute(gmi_error=gmi_error,
                                                                                                         use_reserved_memory=use_reserved_memory,
                                                                                                         best_mfu=global_best_mfu,
                                                                                                         all_search_result=all_search_result)
                                         self.strategy.recompute_variance = ori_variance_status
 
-                                    elif recompute_type == 'full_block':
-                                        self.strategy.recompute_granularity = "full_block"
-                                        ori_variance_status = self.strategy.recompute_variance
-                                        self.strategy.recompute_variance = False # megatron-LM's full recompute does not support variance
-                                        search_best_strategy = self.search_best_recompute_layer_num(
-                                                                                layer_num=self.model_config.layer_num,
-                                                                                use_reserved_memory = use_reserved_memory,
-                                                                                gmi_error=gmi_error,
-                                                                                best_mfu=global_best_mfu,
-                                                                                all_search_result=all_search_result,
-                                                                                save_path=best_strategy_cost_path)
-                                        self.strategy.recompute_variance = ori_variance_status
-                                    elif recompute_type == 'layer_only':
-                                        # recompute_granularity is defined by user, we only search the best layer num
-                                        search_best_strategy = self.search_best_recompute_layer_num(
-                                                                                layer_num=self.model_config.layer_num,
-                                                                                use_reserved_memory = use_reserved_memory,
-                                                                                gmi_error=gmi_error,
-                                                                                best_mfu=global_best_mfu,
-                                                                                all_search_result=all_search_result,
-                                                                                save_path=best_strategy_cost_path)
-                                    elif recompute_type == 'selective_recompute':
-                                        self.strategy.recompute_granularity = "selective_recompute"
-                                        self.strategy.recompute_layer_num = math.ceil(layer_num/pp_size)
-                                        search_best_strategy = self.search_best_selective_recompute(
-                                            use_reserved_memory=use_reserved_memory,
-                                            gmi_error=gmi_error,
-                                            best_mfu=global_best_mfu,
-                                            all_search_result=all_search_result,
-                                            save_path=best_strategy_cost_path
-                                        )
-                                    else:
-                                        raise NotImplementedError(f'recompute strategy {recompute_search_type} not implemented')
-                                    
                                     if search_best_strategy and 'mfu' in search_best_strategy:
                                         global_best_strategy = search_best_strategy
                                         global_best_mfu = search_best_strategy['mfu']
@@ -3690,7 +3103,52 @@ class PerfLLM(PerfBase):
         }
         
     
-    def simulate(self, save_path, merge_lanes=True):
-        """This function simulates operator scheduling and communication synchronization to evaluate end-to-end performance and generate execution traces. """
-        run_simulation(self, save_path, merge_lanes=merge_lanes)
+    def simulate(
+        self,
+        save_path,
+        merge_lanes=True,
+        *,
+        trace=False,
+        trace_detail=True,
+        memory_snapshot=False,
+        memory_viz_snapshot=False,
+        raw_log=False,
+        offload_schedule_summary=False,
+        offload_memory_summary=False,
+        zbh1=False,
+        tensor_stats=False,
+    ):
+        """Simulate scheduling and write final timing/memory results.
+
+        Expensive diagnostic artifacts are opt-in. Set ``trace=True`` for a
+        Chrome trace, ``trace_detail=False`` for a cheaper performance-only
+        trace, ``memory_snapshot=True`` or ``memory_viz_snapshot=True`` for
+        detailed memory timelines, and ``raw_log=True`` for the simulator log.
+        The final ``simu_timing_summary.json`` and
+        ``simu_memory_result.json`` remain enabled by default where the
+        strategy supports simulator memory tracking.
+
+        ``tensor_stats=True`` models an observation iteration, including hidden
+        hooks and optimizer snapshots. Collector timing is not calibrated.
+        Use ``merge_lanes=False`` for physical-rank ownership; merged results
+        describe representative ranks, not a global worst-owner bound.
+        Merged observation replays also export ``tensor_stats_owner_projection.json``:
+        this separates training and optimizer phases and projects all owners
+        under the balanced-token assumption, without claiming physical replay.
+        """
+        validate_pp_schedule_support(self.strategy, self._vp_size())
+        run_simulation(
+            self,
+            save_path,
+            merge_lanes=merge_lanes,
+            trace=trace,
+            trace_detail=trace_detail,
+            memory_snapshot=memory_snapshot,
+            memory_viz_snapshot=memory_viz_snapshot,
+            raw_log=raw_log,
+            offload_schedule_summary=offload_schedule_summary,
+            offload_memory_summary=offload_memory_summary,
+            zbh1=zbh1,
+            tensor_stats=tensor_stats,
+        )
  

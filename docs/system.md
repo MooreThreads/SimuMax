@@ -300,12 +300,18 @@ Memory access bandwidth description, including bandwidth for various memory acce
     }
 }
 ```
-Here, `default` represents the default memory access bandwidth and its efficiency. Besides the default, we add operator-specific fine-tuned efficiency for 3 memory-bound operators that users can customize:
+Here, `default` represents the default memory access bandwidth and its efficiency. Besides the default, we add operator-specific fine-tuned efficiency for memory-bound operators that users can customize:
 - `permute_fwd` represents memory access bandwidth and efficiency for the permute forward pass.
 - `permute_bwd` represents memory access bandwidth and efficiency for the permute backward pass.
 - `ce` represents memory access bandwidth and efficiency for cross entropy.
 
 ## networks
+
+Use `networks` to define communication profiles for the available links.
+A strategy can select one by name with a field such as `tp_net` or
+`pp_net`. With `"auto"`, the strategy infers the profile from the
+topology and parallel sizes.
+
 ### FC8
 Whether it is FC8 (Fully Connected 8) interconnect.
 ### intra_with_pcie

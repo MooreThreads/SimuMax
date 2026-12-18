@@ -26,13 +26,14 @@ python simulator_trace_snapshot.py
 ```
 
 The example uses `llama2-tiny`, trims it to two layers for speed, runs
-`run_estimate()`, then calls `simulate()` and prints a short summary of the
-exported artifacts. Pass `--output DIR` to choose a different artifact
-directory.
+`run_estimate()`, then calls `simulate()` with explicit trace and snapshot
+options and prints a short summary of the exported artifacts. Pass `--output
+DIR` to choose a different artifact directory. A normal `simulate()` call does
+not create these diagnostic files unless they are requested.
 
 ### Trace
 
-`tracing_logs.json` is always exported. It is a Chrome trace style event list
+The example requests `tracing_logs.json.gz`, a Chrome trace style event list
 that can be opened by Perfetto or Chrome tracing.
 
 Common parsing fields:
@@ -59,11 +60,15 @@ comm_slices = [
 ]
 ```
 
+Pass `trace_detail=False` when only basic performance slices are needed. This
+skips flow markers, compute scope inference, and display-only lane polishing.
+Use the default `trace_detail=True` for debugging and overlap audits.
+
 ### Snapshot
 
-The current simulator memory timeline exports memory artifacts for `pp_size == 1`
-or for the sync pipeline memory path (`pp_comm_async == false`). This example
-uses `pp_size == 1`, so it writes:
+The simulator always computes the final memory result when its memory timeline
+is required by the strategy. Detailed memory artifacts are opt-in. This example
+requests them explicitly and writes:
 
 - `simu_memory_result.json`: compact static and peak allocated memory by rank.
 - `simu_memory_snapshot.json`: detailed memory timeline.

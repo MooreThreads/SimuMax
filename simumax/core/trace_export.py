@@ -79,7 +79,7 @@ def schedule_records_to_tracing_logs(schedules):
             if kind.startswith("F"):
                 operation = "fwd"
                 call_stack = [label]
-            elif kind.startswith("B"):
+            elif kind.startswith(("B", "W", "P", "H2D")):
                 operation = "bwd"
                 call_stack = [label]
             else:
@@ -94,7 +94,8 @@ def schedule_records_to_tracing_logs(schedules):
                     "cost": float(task.get("duration") or 0.0),
                     "st": float(task["start"]),
                     "ed": float(task["end"]),
-                    "post": None,
+                    "metadata": {"stream": task["stream"]} if "stream" in task else {},
+                    "post": task.get("post"),
                     "order": None,
                 }
             )

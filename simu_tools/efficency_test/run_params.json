@@ -15,5 +15,8 @@
     "cp_list": [1, 2, 4, 8],
     "tp_list": [1, 2, 4, 8],
     "ep_list": [1, 2, 4, 8, 16, 64],
-    "dtype": ["bf16", "fp8"]
+    "dtype": ["bf16", "fp8"],
+    "embedding_shapes": [
+        {"batch_size": 1, "seq_len": 4096, "hidden_size": 8192, "vocab_size": 128256}
+    ]
 }

@@ -5,9 +5,9 @@ machine-specific result tables when a release has a larger validation set.
 
 ## B200-SXM
 
-The B200 release validation is the current public formal benchmark set. It
-covers dense Llama3 TP/PP cases, DeepSeek MoE EP/PP cases, and long-context CP
-cases on the public B200 system configuration.
+The B200 v1.2 benchmark set covers dense Llama3 TP/PP, DeepSeek MoE EP/PP,
+and representative long-context CP A2A cases. CP is in **Preview** in the
+current simulator.
 
 For the complete B200 release table, see
 [B200 release summary](./b200/b200_release_v1.2_summary.md).

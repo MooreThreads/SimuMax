@@ -42,7 +42,11 @@ def init_config_map(root):
     systems = get_config_files(system_config_dir)   
     return models, strategy, systems
 
-RELEASE_MODELS, RELEASE_STRATEGY, RELEASE_SYSTEM = init_config_map(os.path.join(root, 'configs'))
+# Wheels carry the profiles inside the package. Editable installs use the checkout.
+_config_dir = os.path.join(os.path.dirname(__file__), "configs")
+if not os.path.isdir(_config_dir):
+    _config_dir = os.path.join(root, "configs")
+RELEASE_MODELS, RELEASE_STRATEGY, RELEASE_SYSTEM = init_config_map(_config_dir)
 DEV_MODELS, DEV_STRATEGY, DEV_SYSTEM = init_config_map(os.path.join(root, 'develop', 'configs'))
 
 def get_config(key, version, r_maps:dict, d_maps:dict, m_type):

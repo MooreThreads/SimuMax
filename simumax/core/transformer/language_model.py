@@ -1,100 +1,37 @@
 """models for language model"""
 
 from copy import deepcopy
-from dataclasses import dataclass, asdict
-from typing import List
-from simumax.core.base_struct import MetaModule, InputOutputInfo, PathDebugContext, LinearBase, RecomputeStatus, RecomputeBreakModule
-from simumax.core.config import ModelConfig, StrategyConfig, SystemConfig, AttentionRecomputeConfig, MLPRecomputeConfig, SIMU_DEBUG, ENABLE_SIMU_GRAPH
+from simumax.core.module_base import MetaModule
+from simumax.core.config import ModelConfig, StrategyConfig, SystemConfig, AttentionRecomputeConfig, MLPRecomputeConfig, ENABLE_SIMU_GRAPH
+from simumax.core.nn import ModuleList
+from simumax.core.tensor import cat
 from simumax.core.transformer.dense_module import Embedding, Attention, MLAAttention, LayerNorm, LinearCol, MLP, ParallelCE
 from simumax.core.transformer.moe_module import ExpertMLP
-from simumax.core.utils import format_scope_microbatch_tag
+from simumax.core.transformer.tensor_shape_helpers import as_tensor as _as_tensor
+from simumax.core.tensor_cost import tensor_cost_modeling_enabled
+from simumax.core.transformer.language_model_analysis import (
+    PeakPoint,
+    collect_all_gemm_cost_info,
+    collect_op_info,
+    comp_bwd_activations,
+    comp_bwd_only_activations,
+    comp_fwd_activations,
+    compute_model_activations,
+    fine_grained_offload_memory_specs,
+    iter_module_tree,
+)
+from simumax.core.transformer.language_model_runtime import (
+    configure_llm_block_runtime,
+    configure_llm_model_runtime,
+    prepare_model_recompute_status,
+    register_model_runtime_finalizer,
+)
+from simumax.core.megatron_runtime import (
+    MegatronActivationCheckpoint,
+    MegatronFineGrainedActivationOffloading,
+)
 
-@dataclass
-class PeakPoint:
-    fwd_peak_path:str = None
-    fwd_peak_mem:float = 0.
 
-    bwd_peak_path:str = None
-    bwd_peak_mem:float = 0.
-
-    recomp_fwd_peak_path:str = None
-    recomp_fwd_peak_mem:float = 0.
-
-    recomp_bwd_peak_path:str = None
-    recomp_bwd_peak_mem:float = 0.
-
-    forward_activation_mem_cache:float = 0.
-    cur_stage:str = "forward"
-
-    def set_peak(self, path, mem, stage:str):
-        self.set_stage(stage)
-        if self.cur_stage == "forward":
-            self.fwd_peak_path = path
-            self.fwd_peak_mem = mem
-        elif self.cur_stage == "backward":
-            self.bwd_peak_path = path
-            self.bwd_peak_mem = mem
-        elif self.cur_stage == "recompute_forward":
-            self.recomp_fwd_peak_path = path
-            self.recomp_fwd_peak_mem = mem
-        elif self.cur_stage == "recompute_backward":
-            self.recomp_bwd_peak_path = path
-            self.recomp_bwd_peak_mem = mem
-
-    def update_peak(self, path, mem, stage:str):
-        if mem >= self.peak_mem:
-            self.set_peak(path, mem, stage)
-
-    def set_stage(self, stage):
-        assert stage in ["forward", "backward", "recompute_forward", "recompute_backward"]
-        self.cur_stage = stage
-
-    def set_forward_mem_cache(self, mem_cache):
-        self.forward_activation_mem_cache = mem_cache
-
-    @property
-    def activation_mem_cache(self):
-        return self.forward_activation_mem_cache
-    
-    @property
-    def peak_mem(self):
-        return max(self.fwd_peak_mem, self.bwd_peak_mem, self.recomp_fwd_peak_mem, self.recomp_bwd_peak_mem)
-    
-    @property
-    def peak_stage(self):
-        if self.peak_mem == self.fwd_peak_mem:
-            return "forward"
-        elif self.peak_mem == self.bwd_peak_mem:
-            return "backward"
-        elif self.peak_mem == self.recomp_fwd_peak_mem:
-            return "recompute_forward"
-        else:
-            return "recompute_backward"
-        
-    @property
-    def peak_path(self):
-        if self.peak_mem == self.fwd_peak_mem:
-            return self.fwd_peak_path
-        elif self.peak_mem == self.bwd_peak_mem:
-            return self.bwd_peak_path
-        elif self.peak_mem == self.recomp_fwd_peak_mem:
-            return self.recomp_fwd_peak_path
-        else:
-            return self.recomp_bwd_peak_path
-    
-
-    def to_dict(self):
-        data_dict =  asdict(self)
-        data_dict["activation_mem_cache"] = self.activation_mem_cache
-        data_dict["peak_stage"] = self.peak_stage
-        data_dict["peak_path"]  = self.peak_path
-        data_dict["peak_mem"] = self.peak_mem
-        del data_dict["cur_stage"]
-        del data_dict["forward_activation_mem_cache"]
-        return data_dict
-    
-    def __repr__(self):
-        return f"PeakPoint(path={self.peak_path}, peak_mem={self.peak_mem/1024/1024/1024:.4f} GB, peak_stage={self.peak_stage})"
 class LLMBlock(MetaModule):
     """Single block of LLM"""
 
@@ -113,7 +50,12 @@ class LLMBlock(MetaModule):
         super().__init__(strategy, system, specific_name)
         self.config = deepcopy(config)
         self.layer_idx = layer_idx
+        configure_llm_block_runtime(self, layer_idx)
         self.enable_recompute = enable_recompute
+        self.fine_grained_activation_offloading = MegatronFineGrainedActivationOffloading(self)
+        self.activation_checkpoint = MegatronActivationCheckpoint(self)
+        self._attn_norm_recompute_active = bool(attention_recompute.megatron_layernorm)
+        self._mlp_norm_recompute_active = bool(mlp_recompute.megatron_layernorm)
         self.recompute_granularity = (
             "full"
             if self.strategy.recompute_granularity == "full_block"
@@ -127,7 +69,6 @@ class LLMBlock(MetaModule):
                 norm_size=self.config.hidden_size,
                 norm_type="rms_norm",
                 use_fused_norm=self.strategy.use_fused_norm,
-                has_cached_inputs=False,
                 enable_recompute=attention_recompute.input_layernorm_recompute,
                 strategy=strategy,
                 system=system,
@@ -137,6 +78,7 @@ class LLMBlock(MetaModule):
             x in self.strategy.recompute_granularity
             for x in ["full_block", "attn_only", "sdp_only"]
         )  # for old version 
+        self.attention_residual_recompute = enable_attn_recompute
         if getattr(self.config, 'attention_type', None)=='mla':
             self.attention = MLAAttention(
                     layer_idx=layer_idx,
@@ -161,7 +103,6 @@ class LLMBlock(MetaModule):
                 norm_size=self.config.hidden_size,
                 norm_type="rms_norm",
                 use_fused_norm=self.strategy.use_fused_norm,
-                has_cached_inputs=False,
                 enable_recompute=mlp_recompute.pre_mlp_norm_recompute,
                 strategy=strategy,
                 system=system,
@@ -170,6 +111,7 @@ class LLMBlock(MetaModule):
         enable_mlp_recompute = self.enable_recompute and any(
             x in self.strategy.recompute_granularity for x in ["full_block", "mlp_only"]
         )
+        self.mlp_residual_recompute = enable_mlp_recompute
         if self.config.expert_num == 1 or use_dense:
             self.mlp = MLP(
                     layer_idx=layer_idx,
@@ -189,24 +131,102 @@ class LLMBlock(MetaModule):
                     system=system,
                     specific_name='MoELayer'
                 )
-    def forward(self, input_info:InputOutputInfo, path_debug_context:PathDebugContext):
-        hidden_state = self.layernorm_input(input_info, path_debug_context)
-        hidden_state = self.attention(hidden_state, path_debug_context)
-        hidden_state = self.pre_mlp_layernorm(hidden_state, path_debug_context)
-        out = self.mlp(hidden_state, path_debug_context)
+        self._dense_mlp_recompute_active = bool(
+            getattr(self.mlp, "megatron_mlp_checkpoint", False)
+        )
+
+    def forward(self, hidden_states):
+        hidden_states = _as_tensor(hidden_states)
+        if not tensor_cost_modeling_enabled(self.strategy):
+            with self.activation_checkpoint.checkpoint(
+                self.layernorm_input,
+                enabled=self._attn_norm_recompute_active,
+            ):
+                with self.fine_grained_activation_offloading(self.layernorm_input, name="attn_norm") as attn_norm_offload:
+                    hidden_state = self.layernorm_input(hidden_states)
+            hidden_state = self.attention(hidden_state)
+            if self._attn_norm_recompute_active:
+                hidden_state = self.activation_checkpoint.discard_output_and_register_recompute(
+                    hidden_state,
+                    discard_output_module=self.attention.last_leaf(),
+                    recompute_module=self.layernorm_input,
+                    offload_group=attn_norm_offload if attn_norm_offload else None,
+                )
+            hidden_state = attn_norm_offload.group_offload(hidden_state)
+            with self.activation_checkpoint.checkpoint(
+                self.pre_mlp_layernorm,
+                enabled=self._mlp_norm_recompute_active,
+            ):
+                with self.fine_grained_activation_offloading(self.pre_mlp_layernorm, name="mlp_norm") as mlp_norm_offload:
+                    hidden_state = self.pre_mlp_layernorm(hidden_state)
+            with self.activation_checkpoint.checkpoint(
+                self.mlp,
+                name="mlp",
+                enabled=self._dense_mlp_recompute_active,
+            ):
+                out = self.mlp(hidden_state)
+            if self._mlp_norm_recompute_active:
+                out = self.activation_checkpoint.discard_output_and_register_recompute(
+                    out,
+                    discard_output_module=self.mlp.last_leaf(),
+                    recompute_module=self.pre_mlp_layernorm,
+                    offload_group=mlp_norm_offload if mlp_norm_offload else None,
+                )
+            out = mlp_norm_offload.group_offload(out)
+            return out
+
+        residual = hidden_states
+        with self.activation_checkpoint.checkpoint(
+            self.layernorm_input,
+            enabled=self._attn_norm_recompute_active,
+        ):
+            with self.fine_grained_activation_offloading(self.layernorm_input, name="attn_norm") as attn_norm_offload:
+                hidden_state = self.layernorm_input(hidden_states)
+        attention_out = self.attention(hidden_state)
+        if self._attn_norm_recompute_active:
+            attention_out = self.activation_checkpoint.discard_output_and_register_recompute(
+                attention_out,
+                discard_output_module=self.attention.last_leaf(),
+                recompute_module=self.layernorm_input,
+                offload_group=attn_norm_offload if attn_norm_offload else None,
+            )
+        hidden_state = attention_out.add(
+            residual,
+            enable_recompute=self.attention_residual_recompute,
+            name="AttentionResidualAdd",
+        )
+        hidden_state = attn_norm_offload.group_offload(
+            hidden_state, forced_released_tensors=[residual]
+        )
+
+        residual = hidden_state
+        with self.activation_checkpoint.checkpoint(
+            self.pre_mlp_layernorm,
+            enabled=self._mlp_norm_recompute_active,
+        ):
+            with self.fine_grained_activation_offloading(self.pre_mlp_layernorm, name="mlp_norm") as mlp_norm_offload:
+                hidden_state = self.pre_mlp_layernorm(hidden_state)
+        with self.activation_checkpoint.checkpoint(
+            self.mlp,
+            name="mlp",
+            enabled=self._dense_mlp_recompute_active,
+        ):
+            mlp_out = self.mlp(hidden_state)
+        if self._mlp_norm_recompute_active:
+            mlp_out = self.activation_checkpoint.discard_output_and_register_recompute(
+                mlp_out,
+                discard_output_module=self.mlp.last_leaf(),
+                recompute_module=self.pre_mlp_layernorm,
+                offload_group=mlp_norm_offload if mlp_norm_offload else None,
+            )
+        out = mlp_out.add(
+            residual,
+            enable_recompute=self.mlp_residual_recompute,
+            name="MLPResidualAdd",
+        )
+        out = mlp_norm_offload.group_offload(out, forced_released_tensors=[residual])
         return out
     
-    def prefill(self, args, call_stk='', com_buff=None):
-        if not self.status_ready:
-            self.set_first_last_recompute_status()
-            self.set_leaf_full_name(self.full_name)
-            self.status_ready = True
-        self.call_stk = f"{call_stk}{self.call_stk}{self.layer_idx}"
-        for layer in self.children_ordered_module:
-            self.layers.append(layer)
-            layer.prefill(args, self.call_stk, com_buff=com_buff)
-
-
 class LLMModel(MetaModule):
     """Full model of LLM"""
 
@@ -216,6 +236,18 @@ class LLMModel(MetaModule):
         dense_layers: int=0,
         preprocess=True,
         postprocess=True,
+        mtp_layer_num: int = 0,
+        mtp_layer_start: int = None,
+        mtp_process: bool = False,
+        loss_process: bool = None,
+        lm_loss_process: bool = None,
+        mtp_loss_process: bool = None,
+        final_layernorm_process: bool = None,
+        mtp_input_factor: int = 1,
+        mtp_embedding_process: bool = False,
+        mtp_external_embedding: bool = False,
+        mtp_owns_embedding_copy=None,
+        mtp_use_dense: bool = None,
         model_config: ModelConfig = None,
         strategy: StrategyConfig = None,
         system: SystemConfig = None,
@@ -227,7 +259,42 @@ class LLMModel(MetaModule):
         self.recompute_granularity = "submodule"
         self.layer_num = layer_num
         self.preprocess = preprocess
-        self.postprocess = postprocess
+        legacy_loss_process = postprocess if loss_process is None else loss_process
+        self.lm_loss_process = (
+            bool(legacy_loss_process)
+            if lm_loss_process is None
+            else bool(lm_loss_process)
+        )
+        self.mtp_loss_process = (
+            bool(legacy_loss_process and (model_config.mtp_num_layers or 0))
+            if mtp_loss_process is None
+            else bool(mtp_loss_process)
+        )
+        self.loss_process = bool(self.lm_loss_process or self.mtp_loss_process)
+        self.postprocess = self.loss_process
+        self.final_layernorm_process = (
+            self.loss_process
+            if final_layernorm_process is None
+            else bool(final_layernorm_process)
+        )
+        self.mtp_layer_num = int(mtp_layer_num or 0)
+        self.mtp_process = bool(mtp_process or self.mtp_layer_num > 0)
+        self.mtp_input_factor = max(1, int(mtp_input_factor or 1))
+        self.mtp_embedding_process = bool(mtp_embedding_process)
+        self.mtp_external_embedding = bool(mtp_external_embedding)
+        self.mtp_owns_embedding_copy = (
+            not preprocess if mtp_owns_embedding_copy is None else mtp_owns_embedding_copy
+        )
+        self.output_sequence_factor = (
+            1 + self.mtp_layer_num
+            if self.mtp_process and not self.loss_process
+            else 1
+        )
+        self.input_sequence_factor = self.mtp_input_factor
+        if self.mtp_embedding_process and not self.mtp_process:
+            self.output_sequence_factor = 1 + int(model_config.mtp_num_layers or 0)
+        self.activation_checkpoint = MegatronActivationCheckpoint(self)
+        configure_llm_model_runtime(self)
         self.status_ready = False
         if preprocess:
             self.embedding = Embedding(
@@ -237,14 +304,15 @@ class LLMModel(MetaModule):
                     system=self.system,
                     specific_name='LanguageModelEmbedding_0'
                 )
-        # self.layers = []
+        layer_modules = []
         for i in range(layer_num):
-            enable_recompute = self.strategy.is_recompute and (
-                i < self.strategy.recompute_layer_num
-            ) 
+            enable_recompute = self.strategy.is_megatron_full_recompute_layer(i) or (
+                self.strategy.is_megatron_selective_recompute
+                and i < self.strategy.recompute_layer_num
+            )
             attention_recompute_config = self.strategy.parse_attention_recompute(i)
             mlp_recompute_config = self.strategy.parse_mlp_recompute(i)
-            setattr(self, f'layer_{i}', LLMBlock(
+            layer = LLMBlock(
                     layer_idx=i,
                     enable_recompute=enable_recompute,
                     attention_recompute = attention_recompute_config,
@@ -254,354 +322,224 @@ class LLMModel(MetaModule):
                     system=self.system,
                     use_dense=(i < dense_layers),
                 )
+            setattr(self, f'layer_{i}', layer)
+            layer_modules.append(layer)
+        self.layers = ModuleList(layer_modules)
+        if self.mtp_embedding_process and not self.mtp_process:
+            from simumax.core.transformer.mtp_module import MTPEmbeddingBlock
+
+            self.mtp_embedding = MTPEmbeddingBlock(
+                self.model_config, strategy, system,
+                owns_embedding_copy=self.mtp_owns_embedding_copy,
             )
-        if postprocess:
+        if self.mtp_process:
+            from simumax.core.transformer.mtp_module import MultiTokenPredictionBlock
+
+            mtp_layer_start = (
+                self.model_config.layer_num
+                if mtp_layer_start is None
+                else mtp_layer_start
+            )
+            if mtp_use_dense is None:
+                mtp_use_dense = (self.model_config.layer_num - 1) < self.model_config.dense_layers
+            self.mtp = MultiTokenPredictionBlock(
+                layer_start=mtp_layer_start,
+                layer_num=self.mtp_layer_num,
+                config=self.model_config,
+                strategy=strategy,
+                system=system,
+                use_dense=mtp_use_dense,
+                # Megatron keeps a tied embedding replica on an MTP-only stage.
+                # It has local optimizer state even though checkpoint metadata
+                # marks it as shared with the pre-process embedding.
+                owns_embedding_copy=self.mtp_owns_embedding_copy,
+                external_embedding=self.mtp_external_embedding,
+            )
+            from simumax.core.native_linear_memory import share_weight
+            embedding_owner = self.embedding if preprocess else None
+            for mtp_layer in self.mtp.layers:
+                if mtp_layer.embedding is not None:
+                    if embedding_owner is None:
+                        embedding_owner = mtp_layer.embedding
+                    else:
+                        share_weight(mtp_layer.embedding, embedding_owner)
+        if self.final_layernorm_process:
             self.layernorm = LayerNorm(
                     norm_size=self.model_config.hidden_size,
                     norm_type="rms_norm",
                     use_fused_norm=self.strategy.use_fused_norm,
-                    has_cached_inputs=False,
                     enable_recompute=False,
                     strategy=strategy,
                     system=system,
                 )
-            self.linear_out = LinearCol(
+        if self.loss_process:
+            from simumax.core.transformer.mtp_module import TiedLinearCol
+
+            output_linear_cls = (
+                TiedLinearCol
+                if self.model_config.share_embeddings_and_output_weights and preprocess
+                else LinearCol
+            )
+            if self.lm_loss_process:
+                self.linear_out = output_linear_cls(
                     layer_idx=-1,
                     input_size=self.model_config.hidden_size,
                     output_size=self.model_config.vocab_size,
                     use_bias=False,
-                    has_cached_inputs=False,
                     enable_recompute=False,
                     strategy=strategy,
                     system=system,
                     specific_name='ColumnParallelLinear',
                     enable_fp8 = False,
+                    tp_overlap_impl="megatron_native",
                 )
-            self.parallel_ce = ParallelCE(strategy=self.strategy, system=self.system, specific_name='_VocabParallelCrossEntropy')
+                # Megatron's is_embedding_or_output_parameter: Muon leaves it to Adam.
+                self.linear_out.is_embedding_or_output_parameter = True
+                self.parallel_ce = ParallelCE(strategy=self.strategy, system=self.system, specific_name='_VocabParallelCrossEntropy')
+            # A split auxiliary-loss stage needs a local output-weight replica.
+            # Sharing with the main loss only removes a copy when that loss is
+            # local; subsequent prediction depths reuse the first local head.
+            mtp_loss_count = (
+                self.model_config.mtp_num_layers or 0
+                if self.mtp_loss_process
+                else 0
+            )
+            mtp_linear_out_layers = []
+            mtp_parallel_ce_layers = []
+            for mtp_idx in range(mtp_loss_count):
+                mtp_linear_cls = (
+                    output_linear_cls
+                    if mtp_idx == 0 and not self.lm_loss_process
+                    else TiedLinearCol
+                )
+                linear_out = mtp_linear_cls(
+                    layer_idx=-(mtp_idx + 2),
+                    input_size=self.model_config.hidden_size,
+                    output_size=self.model_config.vocab_size,
+                    use_bias=False,
+                    enable_recompute=False,
+                    strategy=strategy,
+                    system=system,
+                    specific_name=f"MTPColumnParallelLinear_{mtp_idx}",
+                    enable_fp8=False,
+                    tp_overlap_impl="megatron_native",
+                )
+                linear_out.is_embedding_or_output_parameter = True
+                parallel_ce = ParallelCE(
+                    strategy=self.strategy,
+                    system=self.system,
+                    specific_name=f"MTPVocabParallelCrossEntropy_{mtp_idx}",
+                )
+                setattr(self, f"mtp_linear_out_{mtp_idx}", linear_out)
+                setattr(self, f"mtp_parallel_ce_{mtp_idx}", parallel_ce)
+                mtp_linear_out_layers.append(linear_out)
+                mtp_parallel_ce_layers.append(parallel_ce)
+            self.mtp_linear_out = ModuleList(mtp_linear_out_layers)
+            self.mtp_parallel_ce = ModuleList(mtp_parallel_ce_layers)
+            # Declare parameter sharing; runtime use counts determine the
+            # accumulator lifetime independently of names or branch order.
+            from simumax.core.native_linear_memory import share_weight
+            output_uses = ([self.linear_out] if self.lm_loss_process else []) + mtp_linear_out_layers
+            for output_use in output_uses[1:]:
+                share_weight(output_use, output_uses[0])
+            if self.model_config.share_embeddings_and_output_weights and preprocess and output_uses:
+                share_weight(output_uses[0], self.embedding)
+                for output_use in output_uses[1:]:
+                    share_weight(output_use, self.embedding)
             # TODO(sherry): add loss reduce cost
-        
-    def __post_init__(self):
-        super().__post_init__()
-        self.set_first_last_recompute_status()
-        self.set_leaf_full_name(self.full_name)
-        self.status_ready = True
 
-    def set_first_last_recompute_status(self):
-        self.pre_enable_recompute = False
-        self.p_recom_m:MetaModule = None
-        self.all_recompute_nodes:List[MetaModule] = []
-        self.all_leaf_nodes:List[MetaModule] = []
-
-        def add_ordered_module_hook(p_module:MetaModule, sub_module:MetaModule):
-            cur_m = sub_module
-
-            if cur_m.is_leaf_module:
-                cur_m.call_idx = len(self.all_leaf_nodes)
-                self.all_leaf_nodes.append(cur_m)
-
-                # set default recompute status
-                if cur_m.enable_recompute:
-                     cur_m.recompute_status = RecomputeStatus.MIDDLE
-                     self.all_recompute_nodes.append(cur_m)
-    
-                if not self.pre_enable_recompute and cur_m.enable_recompute:
-                    cur_m.recompute_status = RecomputeStatus.FIRST
-                if self.pre_enable_recompute and not cur_m.enable_recompute:
-                    self.p_recom_m.recompute_status = RecomputeStatus.LAST
-                if cur_m.enable_recompute:
-                    self.p_recom_m = cur_m
-                self.pre_enable_recompute = cur_m.enable_recompute
-        
-        self.register_add_ordered_module_hooks(add_ordered_module_hook)     
-
-    def set_breakpoints(self, leaf_modules:List[MetaModule]):
-        for i in range(0, len(leaf_modules)-1):
-            cur_m = leaf_modules[i]
-            next_m = leaf_modules[i+1]
-            if cur_m.is_breakpoints and cur_m.enable_recompute:
-                if SIMU_DEBUG:
-                    print(f"--------- Set breakpoint at:{cur_m.full_name}")
-                cur_m.recompute_status = RecomputeStatus.LAST
-                if next_m.enable_recompute:
-                    next_m.recompute_status = RecomputeStatus.FIRST
-        for i in range(self.layer_num):
-            layer = getattr(self, f"layer_{i}")
-            cur_m = layer.children_ordered_module[0]
-            if cur_m.enable_recompute:
-                if SIMU_DEBUG:
-                    print(f"--------- Set breakpoint at:{cur_m.full_name}")
-                cur_m.is_breakpoints = True
-                cur_m.recompute_status = "first"
-
-    def forward(self, input_info: InputOutputInfo, path_debug_context:PathDebugContext):
+    def forward(self, input_ids):
+        input_ids = _as_tensor(input_ids)
         if self.preprocess:
-            hidden_states = self.embedding(input_info, path_debug_context)
+            hidden_states = self.embedding(input_ids)
         else:
-            hidden_states = input_info
-        
-        for i in range(self.layer_num):
-            layer = getattr(self, f"layer_{i}")
-            hidden_states = layer(hidden_states, path_debug_context)
+            hidden_states = input_ids
 
+        mtp_decoder_inputs = None
+        if self.mtp_external_embedding:
+            factor = 1 + int(self.model_config.mtp_num_layers or 0)
+            seq = hidden_states.size(1)
+            if seq % factor:
+                raise ValueError(
+                    "MTP embedding boundary must contain hidden state and each lookup output"
+                )
+            parts = hidden_states.split(
+                [seq // factor] * factor, dim=1, name="MTPEmbeddingBoundarySplit",
+            )
+            hidden_states, mtp_decoder_inputs = parts[0], parts[1:]
+
+        mtp_hidden_parts = None
+        if (
+            self.loss_process
+            and not self.mtp_process
+            and self.mtp_input_factor > 1
+        ):
+            seq_dim = 1
+            tensor = _as_tensor(hidden_states)
+            section = tensor.size(seq_dim) // self.mtp_input_factor
+            mtp_hidden_parts = tensor.split(
+                [section] * self.mtp_input_factor,
+                dim=seq_dim,
+                name="MTPLossSplit",
+            )
+            hidden_states = mtp_hidden_parts[0]
         
-        if self.postprocess:
-            hidden_states = self.layernorm(hidden_states, path_debug_context)
-            hidden_states = self.linear_out(hidden_states, path_debug_context)
-            out = self.parallel_ce(hidden_states, path_debug_context)  
+        if self.strategy.is_megatron_full_uniform_recompute:
+            chunk_size = self.strategy.recompute_layer_num
+            layer_idx = 0
+            while layer_idx < self.layer_num:
+                chunk_end = min(layer_idx + chunk_size, self.layer_num)
+                with self.activation_checkpoint.checkpoint(
+                    name=f"full_layer_{layer_idx}_{chunk_end}",
+                    enabled=True,
+                ):
+                    for chunk_layer_idx in range(layer_idx, chunk_end):
+                        hidden_states = self.layers[chunk_layer_idx](hidden_states)
+                layer_idx = chunk_end
+        elif self.strategy.is_megatron_full_block_recompute:
+            recompute_layers = min(
+                self.strategy.recompute_layer_num,
+                self.layer_num,
+            )
+            for layer_idx, layer in enumerate(self.layers):
+                with self.activation_checkpoint.checkpoint(
+                    name=f"full_block_layer_{layer_idx}",
+                    enabled=layer_idx < recompute_layers,
+                ):
+                    hidden_states = layer(hidden_states)
+        else:
+            for layer in self.layers:
+                hidden_states = layer(hidden_states)
+
+        if self.final_layernorm_process:
+            hidden_states = self.layernorm(hidden_states)
+
+        if self.mtp_process:
+            mtp_hidden_parts = (
+                self.mtp(hidden_states) if mtp_decoder_inputs is None
+                else self.mtp(hidden_states, mtp_decoder_inputs)
+            )
+        
+        if self.loss_process:
+            out = hidden_states
+            if mtp_hidden_parts is not None:
+                hidden_states = mtp_hidden_parts[0]
+                out = hidden_states
+            if self.lm_loss_process:
+                lm_logits = self.linear_out(hidden_states)
+                out = self.parallel_ce(lm_logits)
+            if self.mtp_loss_process and mtp_hidden_parts is not None:
+                for mtp_idx, mtp_tensor in enumerate(mtp_hidden_parts[1:]):
+                    mtp_logits = self.mtp_linear_out[mtp_idx](mtp_tensor)
+                    self.mtp_parallel_ce[mtp_idx](mtp_logits)
+        elif self.mtp_process and mtp_hidden_parts is not None:
+            out = cat(
+                list(mtp_hidden_parts),
+                dim=1,
+                name="MTPBlockOutputConcat",
+            )
+        elif self.mtp_embedding_process:
+            out = self.mtp_embedding(hidden_states)
         else:
             out = hidden_states
         return out
-
-    def _comp_fwd_activations(self, enable_recompute,  compute_nodes:List[MetaModule], global_cache_mem:int = 0, peak_point:PeakPoint = None, stage:str = "forward"):
-        assert stage in ["forward", "recompute_forward"]
-        for i, m in enumerate(compute_nodes):
-            assert m.is_leaf_module, f"{m.current_full_module_path} is not a leaf module"
-            act_info = m.get_act_info()
-            cur_peak_mem = global_cache_mem + act_info.fwd_peak_mem_no_cache
-            peak_point.update_peak(f"{m.full_name}: {m.current_full_module_path}", cur_peak_mem, stage)
-            
-            # update global cache size
-            if enable_recompute and m.enable_recompute:
-                if stage == "recompute_forward" and m.recompute_status != RecomputeStatus.FIRST:
-                    act_info.cache_for_bwd_mem = act_info.total_activation_mem_cache
-                    global_cache_mem += act_info.cache_for_bwd_mem 
-                elif stage == "forward" and m.recompute_status == RecomputeStatus.FIRST:
-                    act_info.cache_for_bwd_mem = m.all_input_element_num() if not m.offload_inputs else 0
-                    global_cache_mem += act_info.cache_for_bwd_mem 
-
-            else:
-                act_info.cache_for_bwd_mem = act_info.total_activation_mem_cache
-                global_cache_mem += act_info.cache_for_bwd_mem 
-
-            if stage == "forward" and enable_recompute:
-                # if m.recompute_status in [RecomputeStatus.FIRST, RecomputeStatus.LAST, RecomputeStatus.MIDDLE, RecomputeStatus.NO_RECOMPUTE]:
-                if m.recompute_status in [RecomputeStatus.FIRST,  RecomputeStatus.LAST]:
-                    if SIMU_DEBUG:
-                        print(f"Find {m.recompute_status} node: {m.full_name}")
-        peak_point.update_peak(f"{m.full_name}: {m.current_full_module_path}", global_cache_mem, stage)
-        
-        if stage == "forward":
-            peak_point.set_forward_mem_cache(global_cache_mem)
-
-        assert peak_point.peak_mem >= global_cache_mem
-        return global_cache_mem
-    
-    def _comp_bwd_only_activations(self,  nodes:List[MetaModule], global_cache_mem:int = 0,  peak_point:PeakPoint = None, stage = "backward"):
-        assert stage in ["backward", "recompute_backward"]
-
-        for m in nodes[::-1]:
-            assert m.is_leaf_module, f"{m.current_full_module_path} is not a leaf module"
-            act_info = m.get_act_info()
-            cur_peak_mem = global_cache_mem + act_info.bwd_peak_mem_no_cache
-            peak_point.update_peak(f"{m.full_name}: {m.current_full_module_path}", cur_peak_mem, stage)
-
-            global_cache_mem -= act_info.cache_for_bwd_mem 
-
-            act_info.cache_for_bwd_mem = 0  
-
-
-        return global_cache_mem
-
-    def _comp_bwd_activations(self, enable_recompute, global_cache_mem:int = 0, peak_point:PeakPoint = None):
-        leaf_modules = self.get_all_leaf_modules()
-        wait_recompute_nodes:List[MetaModule] = []
-
-        i = len(leaf_modules)-1
-        prepare_recompute_ready = False
-        while i >=0:
-            m = leaf_modules[i]
-            assert m.is_leaf_module, f"{m.current_full_module_path} is not a leaf module"
-            if (enable_recompute and m.enable_recompute and # global recompute enabled and module recompute enabled 
-                not m.is_recompute_forward_finished and    # module recompute forward not finished
-                not prepare_recompute_ready):              # parepare recompute not ready
-                wait_recompute_nodes.append(m) # add recompute node to list
-                if m.recompute_status == RecomputeStatus.FIRST:
-                    prepare_recompute_ready = True # meet first recompute node, start to recompute
-                i -= 1
-            elif len(wait_recompute_nodes) > 0:
-                wait_recompute_nodes = wait_recompute_nodes[::-1]
-                global_cache_mem = self._comp_fwd_activations(enable_recompute, wait_recompute_nodes, global_cache_mem, peak_point, stage="recompute_forward")
-                global_cache_mem = self._comp_bwd_only_activations(wait_recompute_nodes, global_cache_mem, peak_point, stage="recompute_backward")
-                for m_ in wait_recompute_nodes: # set recompute node to ready
-                    m_.is_recompute_forward_finished = True
-                wait_recompute_nodes = []
-                prepare_recompute_ready = False
-            else:
-                act_info = m.get_act_info()
-                cur_peak_mem = global_cache_mem + act_info.bwd_peak_mem_no_cache
-                peak_point.update_peak(f"{m.full_name}: {m.current_full_module_path}", cur_peak_mem, "backward")
-                
-                global_cache_mem -= act_info.cache_for_bwd_mem    
-                act_info.cache_for_bwd_mem = 0  
-                i -= 1
-
-        if len(wait_recompute_nodes) > 0:
-            wait_recompute_nodes = wait_recompute_nodes[::-1]
-            global_cache_mem = self._comp_fwd_activations(enable_recompute, wait_recompute_nodes, global_cache_mem, peak_point, stage="recompute_forward")
-            global_cache_mem = self._comp_bwd_only_activations(wait_recompute_nodes, global_cache_mem, peak_point, stage="recompute_backward")
-        
-
-        assert peak_point.peak_mem >= global_cache_mem
-
-        return  global_cache_mem
-    
-    def compute_activations(self):
-        leaf_nodes = self.get_all_leaf_modules()
-        self.set_breakpoints(leaf_nodes)
-        peak_point = PeakPoint()        
-        enable_recompute = self.strategy.enable_recompute
-        global_cache_mem = self._comp_fwd_activations(enable_recompute=enable_recompute, 
-                                                        compute_nodes=leaf_nodes, 
-                                                        global_cache_mem=0, 
-                                                        peak_point=peak_point)
-
-        global_cache_mem = self._comp_bwd_activations(enable_recompute=enable_recompute, 
-                                                        global_cache_mem=global_cache_mem, 
-                                                        peak_point=peak_point)
-       
-        for i, m in enumerate(leaf_nodes):
-            assert m._act_info.cache_for_bwd_mem == 0, f"{leaf_nodes[i].full_name}._act_info.cache_for_bwd_mem should be 0, but is {m._act_info.cache_for_bwd_mem/1024/1024:.2f} MB"
-
-        assert global_cache_mem == 0, f"global_cache_mem should be 0, but is {global_cache_mem/1024/1024:.2f} MB"          
-
-        return peak_point
-    
-    def get_all_gemm_cost_info(self):
-        all_gemm_info = {
-            "Module":[],
-            "type":[],
-            "B": [],
-            "M": [],
-            "K": [],
-            "N": [],
-            'layout':[],
-            'accumulate':[],
-            'out_dtype':[],
-            # "flops":[],
-            # "IO":[],
-            "compute_cost":[],
-            "memory_cost": [],
-            "cost":[],
-            "bound": []
-        }
-        leaf_modules = self.get_all_leaf_modules()
-        stages = ['fwd', 'bwd_grad_act', 'bwd_grad_w']
-        for module in leaf_modules:
-            assert module._info_ready, f"{module.full_name} is not ready"
-            if isinstance(module, LinearBase):
-                compute_info = module.get_compute_info()
-                cost_info = module.get_cost_info()
-                # fwd/bwd_act/bwd_w
-                bmnk_info = module.get_gemm_bmnk('all')
-                all_gemm_info['B'].extend(bmnk_info['B'])
-                all_gemm_info['M'].extend(bmnk_info['M'])
-                all_gemm_info['K'].extend(bmnk_info['K'])
-                all_gemm_info['N'].extend(bmnk_info['N'])
-                all_gemm_info['layout'].extend(bmnk_info['layout'])
-                all_gemm_info['accumulate'].extend(bmnk_info['accumulate'])
-                all_gemm_info['out_dtype'].extend(bmnk_info['out_dtype'])
-                compute_cost = [module.details[stage]['compute_details']['compute_only_time'] for stage in stages]
-                memory_cost = [module.details[stage]['io_details']['io_time'] for stage in stages]
-                bound = ['IO bound' if m_cost > c_cost else 'compute bound' for m_cost, c_cost in zip(memory_cost, compute_cost)]
-                all_gemm_info['compute_cost'].extend(compute_cost)
-                all_gemm_info['memory_cost'].extend(memory_cost)
-                all_gemm_info['bound'].extend(bound)
-                all_gemm_info['cost'].extend(cost_info.get_all_costs())
-                all_gemm_info['Module'].extend([module.full_name+'.fwd', module.full_name + '.bwd_act', module.full_name + '.bwd_w'])
-                all_gemm_info['type'].extend([module.__class__.__name__]* 3)
-        return all_gemm_info
-
-    def analysis_op_info(self, return_details=False):
-        assert self.init_ready and self.input_info and self.status_ready, "Please initialize the model first!"
-        leaf_modules = self.get_all_leaf_modules()
-        op_infos = {
-            "op":[],
-            "input_shapes":[],
-            "output_shapes":[],
-            "flops":[],
-            "IO":[],
-            "cost":[],
-            "compute_only_time":[],
-            "IO_time":[],
-            "bound":[],
-        }
-        if return_details:
-            op_infos['compute_only_details'] = []
-            op_infos['IO_details'] = []
-
-        for m in leaf_modules:
-            # forward
-            output_shape = m.output_info_.shapes if isinstance(m.output_info_, InputOutputInfo) else [m.output_info_.shape]
-            op_infos["op"].append(m.__class__.__name__)
-            op_infos["input_shapes"].append(m.input_info.shapes + ([m.weight.shape] if hasattr(m, "weight") else []))
-            op_infos['output_shapes'].append(output_shape)
-            op_infos["flops"].append(m._compute_info.fwd_flops)  
-            op_infos["IO"].append(m._compute_info.fwd_accessed_mem)
-            op_infos["cost"].append(m._cost_info.fwd_compute_time)
-            print("----------------------", m.full_name , m.details['fwd'])
-            op_infos['compute_only_time'].append(m.details['fwd']['compute_details']['compute_only_time'])
-            op_infos['IO_time'].append(m.details['fwd']['io_details']['io_time'])
-            op_infos['bound'].append("IO bound" if op_infos['IO_time'][-1] > op_infos['compute_only_time'][-1] else "Compute bound")
-
-            if return_details:
-                op_infos['compute_only_details'].append(m.details['fwd']['compute_details'])
-                op_infos['IO_details'].append(m.details['fwd']['io_details'])
-            
-            # bwd for act
-            op_infos["op"].append(m.__class__.__name__ + "_bwd_act")
-            if hasattr(m, "weight"):
-                if isinstance(m, LinearBase):
-                    weight_shape = [m.get_weight().transpose(-1,-2).shape]
-                else:
-                    weight_shape = [m.weight.shape]
-            else:
-                weight_shape = []   
-
-            op_infos["input_shapes"].append(output_shape + weight_shape)
-            op_infos['output_shapes'].append(m.input_info.shapes)
-            op_infos["flops"].append(m._compute_info.bwd_grad_act_flops)
-            op_infos["IO"].append(m._compute_info.bwd_grad_act_accessed_mem)
-            op_infos["cost"].append(m._cost_info.bwd_grad_act_time)
-            op_infos['compute_only_time'].append(m.details['bwd_grad_act']['compute_details']['compute_only_time'])
-            op_infos['IO_time'].append(m.details['bwd_grad_act']['io_details']['io_time'])
-            op_infos['bound'].append("IO bound" if op_infos['IO_time'][-1] > op_infos['compute_only_time'][-1] else "Compute bound")
-            
-            if return_details:
-                op_infos['compute_only_details'].append(m.details['bwd_grad_act']['compute_details'])
-                op_infos['IO_details'].append(m.details['bwd_grad_act']['io_details'])
-          
-                
-            
-            # bwd for weight   
-            if hasattr(m, "get_weight") and m.get_weight():
-                if isinstance(m, LinearBase):
-                    d_w_lhs_shape = [m.input_info.tensors[0].transpose(-1,-2).shape]
-                else:
-                    d_w_lhs_shape = [m.input_info.shapes]
-                op_infos["op"].append(m.__class__.__name__ + "_bwd_w")
-                op_infos["input_shapes"].append(d_w_lhs_shape + m.output_info_.shapes)
-                op_infos['output_shapes'].append([m.get_weight().shape])
-                op_infos["flops"].append(m._compute_info.bwd_grad_w_flops)
-                op_infos["IO"].append(m._compute_info.bwd_grad_w_accessed_mem)
-                op_infos["cost"].append(m._cost_info.bwd_grad_w_time)
-                op_infos['compute_only_time'].append(m.details['bwd_grad_w']['compute_details']['compute_only_time'])
-                op_infos['IO_time'].append(m.details['bwd_grad_w']['io_details']['io_time'])
-                op_infos['bound'].append("IO bound" if op_infos['IO_time'][-1] > op_infos['compute_only_time'][-1] else "Compute bound")
-
-                if return_details:
-                    op_infos['compute_only_details'].append(m.details['bwd_grad_w']['compute_details'])
-                    op_infos['IO_details'].append(m.details['bwd_grad_w']['io_details'])
-
-        return op_infos
-            
-
-    def prefill(self, args, call_stk='', com_buff=None):
-        if not self.status_ready:
-            self.set_first_last_recompute_status()
-            self.set_leaf_full_name(self.full_name)
-            self.status_ready = True
-        # self.call_stk = f"{call_stk}{self.call_stk}"
-        self.call_stk = f"rank{args.rank}-{format_scope_microbatch_tag(args)}{call_stk}{self.call_stk}"
-        for layer in self.children_ordered_module:
-            self.layers.append(layer)
-            layer.prefill(args, self.call_stk, com_buff=com_buff)

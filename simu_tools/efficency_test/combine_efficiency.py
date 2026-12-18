@@ -130,7 +130,13 @@ networks = {
                 },
                 "p2p": {
                     "scale": 1,
-                    "offset": 0
+                    "offset": 0,
+                    "efficient_factor": 0.8
+                },
+                "mooncake_pp": {
+                    "scale": 1,
+                    "offset": 0,
+                    "efficient_factor": 0.68
                 },
                 "all2all": {
                     "scale": 1,
@@ -288,7 +294,13 @@ pcie_networks = {
                 },
                 "p2p": {
                     "scale": 1,
-                    "offset": 0
+                    "offset": 0,
+                    "efficient_factor": 0.8
+                },
+                "mooncake_pp": {
+                    "scale": 1,
+                    "offset": 0,
+                    "efficient_factor": 0.68
                 },
                 "all2all": {
                     "scale": 1,
@@ -324,11 +336,6 @@ system_template = {
                 "latency_us": 30
             },
             "ce":{
-                "efficient_factor": 0.73,
-                "gbps": 1600,
-                "latency_us": 30
-            },
-            "ce_fusion":{
                 "efficient_factor": 0.73,
                 "gbps": 1600,
                 "latency_us": 30

@@ -254,3 +254,32 @@ Practical rule:
 
 - OOM feasibility: shipped config may be enough
 - timing interpretation: fill missing efficiency first
+
+
+### Embedding calibration
+
+Both one-click entry points (`run_one_click_benchmark.py` and `run.sh`) run
+`test_embedding_efficiency.py` after generating the system JSON. It calibrates
+`embedding_fwd` and `embedding_bwd`. Use
+`embedding_shapes` in `run_params.json` to select batch/sequence/hidden/vocabulary
+sizes (default: 1/4096/8192/128256). IDs are randomly permuted and distinct by
+default; `--distribution uniform` selects uniform random IDs instead.
+
+Backward includes autograd and local FP32 main-grad accumulation. Each
+operator uses 5 warmups and 30 event samples. The tool writes the median
+per-shape efficiency factors to the system JSON using SimuMax traffic and
+GiB/s conventions. Latency defaults to zero. The standalone script accepts
+`--latency-us`.
+
+Raw samples and diagnostic allocated deltas are saved in a separate JSON.
+Workspace remains an analytical estimate, with no shape-specific allocation
+entries in system config. `--skip-compute` skips embedding too;
+`--skip-embedding` only skips embedding calibration in the Python entry point.
+To rerun separately on an idle device:
+
+```bash
+PYTHONPATH=. python simu_tools/efficency_test/test_embedding_efficiency.py \
+  --system-json path/to/system.json \
+  --param-file simu_tools/efficency_test/run_params.json \
+  --output path/to/embedding.json
+```

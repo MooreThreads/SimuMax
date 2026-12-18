@@ -1,20 +1,15 @@
 # B200 Real Reproduction Guide
 
-This guide captures the current B200 real-benchmark baseline used by the
+This guide captures the B200 v1.2 benchmark baseline used by the
 public B200 result summary.
 
-The public formal result table for this baseline is:
-- `docs/b200/b200_release_v1.2_summary.md`
+Use the [v1.2 SimuMax tag](https://github.com/MooreThreads/SimuMax/tree/v1.2)
+to reproduce the [published result table](b200_release_v1.2_summary.md).
+Run the shell commands below from the repository root.
 
-The goal is practical reproducibility:
-- use the same container family;
-- use the same external Megatron checkout;
-- apply the same local patch(es);
-- use the same canonical launcher scripts.
+## 1. Benchmark environment
 
-## 1. Current Local Baseline
-
-The current machine confirms the following runtime baseline:
+The v1.2 B200 runs used:
 
 - OS: `Ubuntu 24.04.3 LTS`
 - Python: `3.12.3`
@@ -38,23 +33,16 @@ Important:
 
 ### Megatron-LM
 
-Current local checkout:
+Megatron-LM revision used in the benchmark:
 - repo: `https://github.com/NVIDIA/Megatron-LM.git`
 - commit: `23e00ed0963c35382dfe8a5a94fb3cda4d21e133`
 
-Suggested reproducible checkout:
-
-```bash
-cd <repo-root>/simu_tools/megatron_scripts
-rm -rf Megatron-LM
-git clone https://github.com/NVIDIA/Megatron-LM.git
-cd Megatron-LM
-git checkout 23e00ed0963c35382dfe8a5a94fb3cda4d21e133
-```
+The [setup script](#9-recommended-setup-procedure) checks out this revision
+and applies the memory-logging patch.
 
 ### TransformerEngine
 
-Current local runtime:
+Transformer Engine version used in the benchmark:
 - version string: `2.11.0+c188b533`
 
 This repo does not vendor a separate TE source checkout. For real benchmark
@@ -90,15 +78,15 @@ Purpose:
 Apply manually:
 
 ```bash
-cd <repo-root>/simu_tools/megatron_scripts/Megatron-LM
-patch --quiet -p1 < ../patches/megatron_b200_memory_logging.patch
+patch --quiet -p1 -d simu_tools/megatron_scripts/Megatron-LM \
+  < simu_tools/megatron_scripts/patches/megatron_b200_memory_logging.patch
 ```
 
 Revert manually:
 
 ```bash
-cd <repo-root>/simu_tools/megatron_scripts/Megatron-LM
-patch --quiet -R -p1 < ../patches/megatron_b200_memory_logging.patch
+patch --quiet -R -p1 -d simu_tools/megatron_scripts/Megatron-LM \
+  < simu_tools/megatron_scripts/patches/megatron_b200_memory_logging.patch
 ```
 
 ### 3.2 Fake PP warmup patch
@@ -117,65 +105,22 @@ Purpose:
 Apply manually:
 
 ```bash
-cd <repo-root>/simu_tools/megatron_scripts/Megatron-LM
-patch --quiet -p1 < ../patches/megatron_fake_pp_warmup.patch
+patch --quiet -p1 -d simu_tools/megatron_scripts/Megatron-LM \
+  < simu_tools/megatron_scripts/patches/megatron_fake_pp_warmup.patch
 ```
 
 Revert manually:
 
 ```bash
-cd <repo-root>/simu_tools/megatron_scripts/Megatron-LM
-patch --quiet -R -p1 < ../patches/megatron_fake_pp_warmup.patch
+patch --quiet -R -p1 -d simu_tools/megatron_scripts/Megatron-LM \
+  < simu_tools/megatron_scripts/patches/megatron_fake_pp_warmup.patch
 ```
 
-### 3.3 Why `git apply` is used here
+### 3.3 Historical benchmark scope
 
-This repo keeps the public B200 launcher logic in tracked shell/python files,
-but `Megatron-LM` itself is still an external checkout. We therefore use
-checked-in patch files for external-checkout deltas that must be reproducible.
-
-Current rule:
-
-- use tracked launcher/wrapper scripts for repo-owned workflow behavior
-- use `git apply` / `patch -p1` only for explicit external Megatron deltas
-
-Also note the current public B200 scope intentionally avoids overlap-style real
-paths:
-
-- the retained formal results do not claim overlap timing support
-- launcher defaults keep overlap-related paths off
-- example knobs include:
-  - `--disable-tp-comm-overlap-rs`
-  - `--disable-tp-comm-overlap-ag`
-  - `--no-overlap-p2p-communication`
-
-So the public B200 workflow currently follows a non-overlap contract. This is
-why the external Megatron checkout still carries tracked patch files instead of
-assuming "clone upstream and run" is enough: we only claim reproducibility for
-the retained non-overlap launcher path and its required external deltas.
-
-In practice this means:
-
-- formal retained B200 results do not depend on overlap timing behavior
-- launcher-side overlap-related features are kept off by default
-- when an external Megatron checkout still needs extra behavior to match the
-  retained public workflow, we carry that delta as a tracked patch and apply it
-  with `git apply` / `patch -p1`
-
-Current examples are:
-
-- all-rank / every-iter memory logging for the formal memory contract
-- fake-PP warmup support for memory-only proxy experiments
-
-### 3.4 Other local modifications
-
-For the current retained B200 real runs, there is no second standalone
-`git apply` patch file checked into this repo for the benchmark launcher path.
-The remaining behavior is carried by the tracked launcher and wrapper scripts in
-this repository itself.
-
-If future work introduces another external patch dependency, add it to this
-section and to `setup_b200_real_env.sh`.
+The v1.2 benchmark launchers disable communication overlap. The memory-logging
+patch captures all-rank peaks. The optional fake-PP warmup patch is for
+memory-only proxy experiments.
 
 ## 4. Required Environment
 
@@ -230,11 +175,11 @@ For single-node fresh repro:
 
 ### Public B200 system config baseline
 
-Retain one canonical public B200 system config:
+B200 system configuration:
 
 - `configs/system/b200_bf16_ceperm.json`
 
-Retain one canonical B200 one-click parameter seed:
+Parameters for regenerating it:
 
 - `tools/b200/run_params/b200_bf16_ceperm_sweep.json`
 
@@ -281,7 +226,7 @@ The parsing and defaults are implemented in:
 
 ### CP
 
-Current formal CP scope keeps only:
+CP is in **Preview** in the current simulator. The v1.2 B200 CP validation covers:
 - dense models;
 - `cp_comm_type=a2a`;
 - long-sequence cases (`32k`, `128k`).
@@ -292,10 +237,13 @@ Current formal CP scope keeps only:
 
 ### VPP
 
-Current agreement:
-- `sync VPP` real/perf is valid;
-- `async VPP` is analyzed through `real + simulator` only;
-- `analysis_cost()` does not currently provide formal async-VPP perf timing.
+The v1.2 preview used sync VPP for the real/perf comparison. Reproduce that
+row with the v1.2 SimuMax checkout. The sync-VPP config in
+the [historical benchmark directory](../../tools/b200/run_params/historical)
+is a fixture for the historical case definitions and compatibility tests.
+SimuMax v1.3 models VPP with asynchronous PP and Mooncake.
+See the [current strategy guide](../strategy.md#async-pipeline-communication)
+for configuration and scheduling limits.
 
 ## 8. B200 FA Efficiency Note
 
@@ -330,15 +278,14 @@ For the shared/public path, prefer the default TE-oriented route in
 
 ## 9. Recommended Setup Procedure
 
-If you want a fresh local setup in this repo layout:
+From the repository root of the v1.2 checkout, run:
 
 ```bash
-cd <repo-root>
 bash simu_tools/megatron_scripts/scripts/setup_b200_real_env.sh
 ```
 
 That script:
-- verifies the current runtime;
+- prints the installed runtime versions for comparison with the benchmark environment;
 - clones/checks out Megatron-LM at the retained commit;
 - applies the B200 memory-logging patch by default;
 - optionally applies the fake-PP warmup patch;

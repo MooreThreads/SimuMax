@@ -4,6 +4,7 @@ from pathlib import Path
 
 from simumax.core.config import ModelConfig, StrategyConfig, SystemConfig
 from simumax.core.perf_llm import PerfLLM
+from simumax.core.trace_io import load_trace_events as _load_trace_events
 from simumax.utils import (
     get_simu_model_config,
     get_simu_strategy_config,
@@ -33,11 +34,7 @@ def build_perf_model():
 
 
 def load_trace_events(trace_path):
-    with open(trace_path, "r", encoding="utf-8") as f:
-        payload = json.load(f)
-    if isinstance(payload, dict):
-        return payload.get("traceEvents", [])
-    return payload
+    return _load_trace_events(trace_path)
 
 
 def summarize_trace(trace_path):
@@ -91,7 +88,7 @@ def summarize_snapshot(snapshot_path):
 
 
 def print_summary(save_path):
-    trace_path = save_path / "tracing_logs.json"
+    trace_path = save_path / "tracing_logs.json.gz"
     memory_result_path = save_path / "simu_memory_result.json"
     snapshot_path = save_path / "simu_memory_snapshot.json"
     memory_viz_path = save_path / "simu_memory_viz_snapshot.pickle"
@@ -134,7 +131,14 @@ def main():
     perf = build_perf_model()
 
     perf.run_estimate()
-    perf.simulate(str(args.output), merge_lanes=not args.no_merge_lanes)
+    # This example explicitly opts in to the expensive diagnostic artifacts.
+    perf.simulate(
+        str(args.output),
+        merge_lanes=not args.no_merge_lanes,
+        trace=True,
+        memory_snapshot=True,
+        memory_viz_snapshot=True,
+    )
     print_summary(args.output)
 
 

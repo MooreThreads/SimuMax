@@ -21,6 +21,9 @@
     "mem_factor": 0.94,
     "recompute_granularity": "selective_recompute",
     "recompute_layer_num": 12,
-    "mlp_recompute":true,
-    "attn_recompute":true
+    "megatron_recompute": true,
+    "megatron_recompute_modules": [
+        "layernorm",
+        "mlp"
+    ]
 }

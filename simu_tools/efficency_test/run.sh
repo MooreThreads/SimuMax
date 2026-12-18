@@ -1,3 +1,4 @@
+set -e
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_ROOT="$(cd "${SCRIPT_DIR}/../.." && pwd)"
 
@@ -13,3 +14,5 @@ python "${SCRIPT_DIR}/test_gemm_efficiency.py"
 python "${SCRIPT_DIR}/test_grouped_gemm_efficiency.py"
 python "${SCRIPT_DIR}/test_fa_efficiency.py"
 python "${SCRIPT_DIR}/combine_efficiency.py"
+
+python "${SCRIPT_DIR}/test_embedding_efficiency.py" --system-json "${SYS_NAME}.json"

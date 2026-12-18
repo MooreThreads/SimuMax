@@ -238,3 +238,27 @@ PYTHONPATH=/path/to/SimuMax python test_gemm_efficiency.py
 
 - 只看 OOM feasibility 时，可以先使用已有配置
 - 要解释 timing 时，先补齐 missing efficiency
+
+
+### Embedding 测速
+
+`run_one_click_benchmark.py` 和 `run.sh` 都会在生成系统配置后运行
+`test_embedding_efficiency.py`，写入 `embedding_fwd` 和 `embedding_bwd` 的
+带宽效率。`--skip-compute` 会跳过这一阶段，也可以用 `--skip-embedding`
+单独跳过 embedding。
+
+`run_params.json` 的 `embedding_shapes` 指定 batch size、seq_len、hidden size
+和 vocab size，默认是 1 / 4096 / 8192 / 128256。默认使用随机打乱、互不重复
+的 ID。BWD 包含本地 FP32 main_grad 累加。每个算子预热 5 次、测量 30 次。
+多 shape 取各 shape 效率的中位数，使用 SimuMax 的访存模型和 GiB/s 单位。
+默认拟合延迟为 0，可用 `--latency-us` 指定固定延迟。原始耗时和 allocated
+增量写入单独的 JSON。Workspace 由模拟器按理论公式估算。
+
+单独重测 embedding（运行前确认设备空闲）：
+
+```bash
+PYTHONPATH=. python simu_tools/efficency_test/test_embedding_efficiency.py \
+  --system-json path/to/system.json \
+  --param-file simu_tools/efficency_test/run_params.json \
+  --output path/to/embedding.json
+```

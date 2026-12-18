@@ -59,6 +59,7 @@ def parse_args() -> argparse.Namespace:
     )
     parser.add_argument("--device-bw-gbps", type=float, default=None, help="Nominal intra-node link bandwidth for efficient_factor fit. If unset, infer from GPU model.")
     parser.add_argument("--skip-compute", action="store_true")
+    parser.add_argument("--skip-embedding", action="store_true", help="Skip embedding calibration after compute config generation.")
     parser.add_argument("--skip-comm", action="store_true")
     parser.add_argument("--skip-fit", action="store_true")
     parser.add_argument("--skip-fixed-latency", action="store_true")
@@ -274,6 +275,16 @@ def main() -> None:
     elif not generated_system.exists():
         raise FileNotFoundError(f"--skip-compute was set but system json does not exist: {generated_system}")
     apply_accelerator_mem_bw(generated_system, mem_bw_gbps)
+
+    if not args.skip_compute and not args.skip_embedding:
+        embedding_report = run_dir / "embedding.json"
+        env = dict(os.environ)
+        env["PYTHONPATH"] = f"{REPO_ROOT}:{env.get('PYTHONPATH', '')}"
+        command = [args.python_exe, str(SCRIPT_DIR / "test_embedding_efficiency.py"),
+                   "--param-file", str(param_file), "--system-json", str(generated_system),
+                   "--mem-bw-gbps", str(mem_bw_gbps), "--output", str(embedding_report)]
+        subprocess.run(command, cwd=REPO_ROOT, env=env, check=True)
+        summary["steps"]["embedding"] = json.loads(embedding_report.read_text())
 
     if not args.skip_comm:
         nccl_bin_dir = Path(args.nccl_bin_dir).resolve() if args.nccl_bin_dir else None
