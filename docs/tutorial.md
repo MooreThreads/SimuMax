@@ -46,12 +46,13 @@ cost_result = perf.analysis_cost()
 
 ## 3. Run a shipped example
 
+Run from the repository root:
+
 ```bash
-cd examples
-python perf_llama3_8b_tp1_pp2.py
+python examples/perf_llama3_8b_tp1_pp2.py
 ```
 
-If you run this from `examples/`, the script creates a result directory in the current working directory.
+The script creates a result directory in the current working directory.
 Typical files include:
 
 - core outputs:
@@ -67,7 +68,11 @@ Typical files include:
 
 Practical reading:
 
-- start with `compute_result.json` and `mem_result.json`
+- Start with `compute_result.json` and `mem_result.json`. In the SUMMARY, use
+  the highest stage's `peak_alloc_mem` to screen allocated-memory budgets.
+  `peak_alloc_mem_with_reserved` divides that estimate by `mem_factor`; use
+  it as a rough headroom check. Confirm borderline cases with target hardware
+  measurements of allocator and runtime overhead.
 - use the `*_config.json` files when you want to reproduce or compare the exact run
 - use `base_info.json` and `model_arch` when you want to inspect the modeled architecture
 
@@ -126,20 +131,71 @@ Recommended path:
 2. change only the fields that are structurally different
 3. pair it with a known-good strategy and system config first
 
+## Configure pipeline or context parallelism
+
+For VPP, set `pp_comm_async=True` and `pp_backend="mooncake"`, including
+layouts that imply multiple virtual chunks. To try VPP2, add these lines
+after `perf.configure(...)` in the minimal example above, before
+`perf.run_estimate()`.
+
+```python
+perf.strategy.interleaving_size = 2
+perf.strategy.pp_comm_async = True
+perf.strategy.pp_backend = "mooncake"
+```
+
+The example uses PP2 with eight microbatches. For other layouts and batch sizes,
+check the [VPP group-size requirements](./strategy.md#async-pipeline-communication).
+For long-context workloads, choose the actual attention runtime using the
+[CP Preview configuration](./strategy.md#context-parallelism-preview).
+
 ## 7. Generate simulator trace and optional memory artifacts
 
-`simulate()` exports simulator-side artifacts that help explain timing and memory behavior:
+`simulate()` writes a timing summary by default. It also writes a compact
+memory result for strategies that use simulator memory tracking.
 
 ```python
 perf.simulate("tmp/llama3_8b_a100_trace")
 ```
 
-This always writes `tracing_logs.json`. Depending on the strategy and current
-memory-timeline path, you may also see:
+The default path writes `simu_timing_summary.json` and, when the selected
+strategy needs a memory timeline, `simu_memory_result.json`. To request a
+Chrome trace and detailed memory snapshots, declare them at the call site:
 
-- `simu_memory_result.json`
+```python
+perf.simulate(
+    "tmp/llama3_8b_a100_trace",
+    trace=True,
+    memory_snapshot=True,
+    memory_viz_snapshot=True,
+)
+```
+
+The diagnostic path additionally writes:
+
+- `tracing_logs.json.gz`
 - `simu_memory_snapshot.json`
 - `simu_memory_viz_snapshot.pickle`
+
+Diagnostic options are keyword-only and disabled by default:
+
+| Option | Additional output |
+| --- | --- |
+| `trace=True` | `tracing_logs.json.gz` (gzip level 1) |
+| `trace_detail=False` | With `trace=True`, omit flows, scope classification and display lane adjustments |
+| `memory_snapshot=True` | `simu_memory_snapshot.json` |
+| `memory_viz_snapshot=True` | `simu_memory_viz_snapshot.pickle` |
+| `raw_log=True` | `log.log`, without converting it into a trace |
+| `offload_schedule_summary=True` | `offload_schedule_summary.json`, without requiring a trace file |
+| `offload_memory_summary=True` | Offload memory and iteration-state diagnostics, where applicable |
+| `zbh1=True` | Zero-bubble planned/executed schedule diagnostics, where applicable |
+
+`trace_detail` defaults to `True`; it controls presentation, not the final
+simulated timing or memory calculation. Existing
+`strategy.export_offload_schedule_summary=True` remains an explicit opt-in.
+Memory snapshots retain the same strategy support as the simulator memory
+result. When reusing an output directory, disabled simulator-owned artifact
+files are removed so old traces cannot be mistaken for current results.
 
 For a simple public example that usually includes the memory artifacts,
 start from a shipped single-stage strategy such as
@@ -156,12 +212,17 @@ perf.configure(
     system_config=SystemConfig.init_from_config_file("configs/system/a100_pcie.json"),
 )
 perf.run_estimate()
-perf.simulate("tmp/llama3_8b_a100_trace")
+perf.simulate(
+    "tmp/llama3_8b_a100_trace",
+    trace=True,
+    memory_snapshot=True,
+    memory_viz_snapshot=True,
+)
 ```
 
-This example uses `pp_size == 1`, so it will export the memory artifacts as
-well as `tracing_logs.json`. More generally, the current implementation exports
-memory artifacts when `pp_size == 1` or `pp_comm_async == false`.
+This example uses `pp_size == 1`, so its explicit options produce the trace and
+memory artifacts. Without those options, the same simulation still computes
+the final timing and memory result but skips the detailed files.
 
 Use these when:
 
@@ -239,9 +300,10 @@ room for NCCL buffers, allocator/runtime overhead, and other components that
 are not modeled explicitly in the strategy search. For a first search on a new
 machine, `10` is a reasonable conservative starting point.
 
-Recommended practice:
+The parallel-strategy helper searches with `recompute_search_type=["no_recompute"]`.
+To compare Megatron recompute configurations, run `run_estimate()` for each
+candidate strategy.
 
-- start from the nearest shipped strategy
-- keep `ep=1` for dense models
-- search a small legal space first
-- expand recompute or VPP only after the basic search is stable
+Start from the nearest shipped strategy and keep `ep=1` for dense models.
+When CP is set, choose PP candidates such that `world_size` is divisible by
+`tp_size * cp_size * pp_size`.

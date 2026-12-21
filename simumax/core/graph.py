@@ -29,7 +29,6 @@ class Node:
     outputs: List[str]  # 输出张量名称列表
     enable_recompute: bool = False  # 是否启用重计算
     attributes: Dict[str, Any] = None  # 操作属性
-    cache_inputs: bool = False  # 是否缓存输入
     domain: str = ""    # 操作域（如 '' 表示AI, 'com.microsoft' 等）
     visited: bool = False
 
@@ -67,15 +66,7 @@ class Graph:
                 nodes.extend(self.forward_edges[output])
         return nodes
     
-    def is_recompute_varaince_node(self, node: Node, next_nodes: List[Node]):
-        if not node.enable_recompute:
-            return False
-        for o in next_nodes:
-            if o.enable_recompute:
-                return False
-        return True
-
-    def traverse_forward_from_tensor(self, tensor: FakeTensor, pre_node: Node = None, set_variance_node: bool = False):
+    def traverse_forward_from_tensor(self, tensor: FakeTensor, pre_node: Node = None):
         if isinstance(tensor, FakeTensor):
             input_name = tensor.onnx_name
         else:
@@ -86,12 +77,8 @@ class Graph:
             if node.visited:
                 continue
             node.visited = True
-            if set_variance_node and pre_node and pre_node.enable_recompute and \
-                self.is_recompute_varaince_node(node, self.get_next_nodes_by_node(node)):
-                node.op.set_variance_node(True)
-            
             for output in node.outputs:
-                self.traverse_forward_from_tensor(output, node, set_variance_node)
+                self.traverse_forward_from_tensor(output, node)
 
     def to_dict(self):
         """将图转换为字典格式，便于序列化"""
@@ -101,7 +88,6 @@ class Graph:
                 "name": n.name,
                 "op_type": n.op_type,
                 "enable_recompute": n.enable_recompute,
-                "is_variance_node": n.op.is_variance_node,
                 "inputs": n.inputs,
                 "outputs": n.outputs,
                 "call_idx": n.op.call_idx,
@@ -319,12 +305,7 @@ def visualize_with_graphviz(json_path, output_path="computational_graph"):
             label += f"\n---\n{attrs_str}"
         color = 'yellow' if node['enable_recompute'] else 'lightblue'
         color = 'green' if node['enable_recompute'] else 'lightblue'
-        # color = 'yellow' if node['is_variance_node'] else color
-        if node['is_variance_node']:
-            style = 'filled,dashed'
-            color = '#ffd700'
-        else:
-            style = 'filled,solid'
+        style = 'filled,solid'
         dot.node(node['name'], label, fillcolor=color, style=style)
     
     # 添加中间张量节点

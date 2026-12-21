@@ -4,6 +4,10 @@ Release status: `released`
 
 Release date: 2026-05-11
 
+> This page records v1.2 behavior. The strategy guide describes current
+> [async VPP](strategy.md#async-pipeline-communication) and
+> [CP Preview](strategy.md#context-parallelism-preview).
+
 ## Summary
 
 SimuMax v1.2 refreshes the public B200 benchmark surface, adds formal dense CP
@@ -34,7 +38,7 @@ Representative B200 sync-VPP preview check:
 |---|---:|---:|---:|---|
 | `llama3_70b_l8_tp1_pp4_vp2_dp2_mbc8_sync` | 680.70 | 661.21 | 663.29 | Preview |
 
-This row is included only as a current behavior check for sync-VPP. It is not
+This row is included as a v1.2 behavior check for sync-VPP. It is not
 part of the formal B200 benchmark table.
 
 ## Tooling

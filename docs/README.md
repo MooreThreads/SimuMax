@@ -1,6 +1,6 @@
-# SimuMax Docs
+# SimuMax v1.3 Documentation
 
-This folder holds the public documentation for SimuMax.
+See [v1.3 release notes](release_v1.3.md) for the current feature scope.
 
 Recommended first-time order:
 
@@ -40,6 +40,10 @@ Use the shipped config directly only when the target machine and dominant operat
 
 Simulator artifacts are meant to help users understand stage-level timing, memory peaks, and cache lifetime, and to compare those modeled results against real traces or real memory evidence.
 
+For interleaved pipelines and long-context workloads, see the strategy guide's
+[async VPP requirements](./strategy.md#async-pipeline-communication) and
+[CP Preview configuration](./strategy.md#context-parallelism-preview).
+
 If you only need a smoke test or rough OOM estimate, you do not need to start with trace or snapshot generation.
 
 ## 5. Search batch settings or parallel strategies
@@ -55,7 +59,7 @@ Recommended order:
 
 ## Benchmarks
 
-- Release notes: [release_v1.2.md](./release_v1.2.md)
+- [v1.2 release notes](./release_v1.2.md)
 - Public benchmark summary: [FULL_RESULTS.md](./FULL_RESULTS.md)
 
 ## B200 Public Materials

@@ -104,10 +104,11 @@ MoE 相关字段：
 - `moe_pad_expert_input_to_capacity`
 - `group_linear_mode`
 
-其中 `dense_layers` 很重要：
+其中这些字段很重要：
 
-- 它表示当前 MoE 模型前面有多少层仍然按 dense layer 建模。
-- 这个字段会直接影响 pipeline stage 的 memory 和 timing。
+- `dense_layers` 表示当前 MoE 模型前面有多少层仍然按 dense layer 建模，会直接影响 pipeline stage 的 memory 和 timing。
+- `capacity` 是 SimuMax 的 balanced MoE token budget scale。路由后的 token 数按 `ceil(batch_size * seq_len * topk / expert_num) * expert_num * capacity` 建模，使 grouped expert GEMM 的 shape 保持 balanced，并且能被 expert 数整除。
+- `moe_pad_expert_input_to_capacity` 已软废弃。为了兼容旧 model JSON 仍然接受这个字段，但它不再改变 SimuMax 的 routed-token shape；需要改变建模 token budget 时使用 `capacity`。设置为 `false` 时应理解为 balanced dropless 近似，而不是精确复现 Megatron `--no-capacity` 的 per-expert 非均衡。
 
 MLA 相关字段：
 
@@ -126,6 +127,7 @@ MoE / MLA 用户建议重点检查：
   - `moe_ffn_hidden_size`
   - `moe_shared_expert_intermediate_size`
   - `dense_layers`
+  - `capacity`
 - MLA:
   - `attention_type="mla"`
   - `qk_head_dim`
@@ -133,6 +135,17 @@ MoE / MLA 用户建议重点检查：
   - `v_head_dim`
   - `q_lora_rank`
   - `kv_lora_rank`
+
+## Multi-token prediction 与 embedding 权重共享
+
+| 参数 | 默认值 | 含义 |
+|---|---|---|
+| `mtp_num_layers` | `0` | 在 decoder `layer_num` 之外增加的 MTP 层数；0 表示关闭 MTP。 |
+| `mtp_loss_scaling_factor` | `0.1` | model 配置中的 Megatron MTP auxiliary-loss 系数，不单独增加 kernel 耗时项。 |
+| `share_embeddings_and_output_weights` | `false` | main input embedding 与 output weight 共享时的参数/梯度 ownership 核算；放置和同步仍服从 pipeline layout。 |
+
+通过 strategy 的 `pipeline_model_parallel_layout` 放置 MTP、可选的 MTP embedding
+lookup 和辅助 loss，详见 [layout token 与限制](strategy-zh.md#自定义-pipeline-layout)。
 
 ## 词表 padding
 

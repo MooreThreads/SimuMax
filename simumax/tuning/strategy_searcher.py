@@ -24,8 +24,8 @@ CANDIDATE_STRATEGY = {
     "use_flash_sdp": [True],
     "use_fp32_accum_grad": [True],
     "use_fused_swiglu": [True],
-    "enable_recompute": [False, True],
-    "recompute_granularity": ["full_block"],
+    "enable_recompute": [False],
+    "recompute_granularity": [None],
     "mem_factor": [0.94],
 }
 
@@ -45,6 +45,9 @@ class StrategySearcher:
         acccording to the tp size && world size to compute the candidate parallel size
         """
         tp_size = params["tp_size"]
+        # ``cp_size`` is optional in candidate dictionaries, but it is part of
+        # the dense data-parallel mesh when it is present.
+        cp_size = params.get("cp_size", 1)
         world_size = params["world_size"]
         assert world_size % tp_size == 0, "world size should be divisible by tp size"
 
@@ -56,7 +59,7 @@ class StrategySearcher:
         for pp_size in range(1, world_size // tp_size + 1):
             if layer_num % pp_size != 0:
                 continue
-            if (world_size // tp_size) % pp_size != 0:
+            if world_size % (tp_size * cp_size * pp_size) != 0:
                 continue
             if expert_num == 1:
                 candidate_list.append({"pp_size": pp_size, "ep_size": 1, "etp_size": 1})
@@ -93,6 +96,11 @@ class StrategySearcher:
 
         final_combinations = []
         for params in combinations:
+            if params.get("enable_recompute") and not params.get("megatron_recompute"):
+                raise NotImplementedError(
+                    "Legacy recompute search is no longer supported; "
+                    "provide megatron_recompute=True and its current configuration"
+                )
             for params_with_full_shard in self._comp_cand_parallel_size(params):
                 layers = (
                     self.model_config.layer_num // params_with_full_shard["pp_size"]
@@ -131,11 +139,10 @@ class StrategySearcher:
                 return "high_intra_node"
             return "inter_node"
 
-        strategy.tp_net = select_impl("tp", dense_mesh_order, dense_mesh_size)
-        strategy.dp_net = select_impl("dp", dense_mesh_order, dense_mesh_size)
-        strategy.pp_net = select_impl("pp", dense_mesh_order, dense_mesh_size)
-        strategy.etp_net = select_impl("etp", moe_mesh_order, moe_mesh_size)
-        strategy.ep_net = select_impl("ep", moe_mesh_order, moe_mesh_size)
+        for name in dense_mesh_order:
+            strategy._resolve_network(f"{name}_net", select_impl(name, dense_mesh_order, dense_mesh_size))
+        for name in ("etp", "ep"):
+            strategy._resolve_network(f"{name}_net", select_impl(name, moe_mesh_order, moe_mesh_size))
 
     def _prune_strategy(self):
         raise NotImplementedError
@@ -152,61 +159,64 @@ class StrategySearcher:
 
         for params in tqdm(combinations):
 
+            # convert to StrategyConfig
+            cur_candidate_strategy = StrategyConfig.init_from_dict(params)
+            self._select_net(cur_candidate_strategy)
+            perf_model = PerfLLM()
             try:
-                # convert to StrategyConfig
-                cur_candidate_strategy = StrategyConfig(**params)
-                self._select_net(cur_candidate_strategy)
-                perf_model = PerfLLM()
+                # Validate separately from evaluation.
                 perf_model.configure(
                     strategy_config=cur_candidate_strategy,
                     model_config=self.model_config,
                     system_config=self.system_config,
                 )
-                # choose max batch size for now
-                max_micro_batch_size = perf_model.search_max_micro_batch_size()
-                if max_micro_batch_size < 1:
-                    print(
-                        f"Error: memory is not enough, skip this strategy {cur_candidate_strategy.to_dict()}"  # pylint: disable=line-too-long
-                    )
-                    # TODO: prune some invalid strategies
-                    continue
+            except (AssertionError, ValueError, NotImplementedError) as err:
+                print(f"Invalid configuration: {err}, skip {params}")
+                continue
 
-                cur_candidate_strategy.micro_batch_size = max_micro_batch_size
-                # when we don't consider batch size constraint,
-                # we set micro_batch_num to a large number to avoid the overhead of bubble
-                # but it is not reasonable, need to consider the global batch size constraint here
-                if cur_candidate_strategy.pp_size > 1:
-                    cur_candidate_strategy.micro_batch_num = 128
+            # choose max batch size for now
+            max_micro_batch_size, _ = perf_model.search_max_micro_batch_size()
+            if max_micro_batch_size < 1:
+                print(
+                    f"Error: memory is not enough, skip this strategy {cur_candidate_strategy.to_dict()}"  # pylint: disable=line-too-long
+                )
+                # TODO: prune some invalid strategies
+                continue
+
+            cur_candidate_strategy.micro_batch_size = max_micro_batch_size
+            # when we don't consider batch size constraint,
+            # we set micro_batch_num to a large number to avoid the overhead of bubble
+            # but it is not reasonable, need to consider the global batch size constraint here
+            if cur_candidate_strategy.pp_size > 1:
+                cur_candidate_strategy.micro_batch_num = 128
+            try:
                 perf_model._set_strategy_config(cur_candidate_strategy)
                 perf_model._cross_sanity_check()
-
-                perf_model.run_estimate()
-
-                cost_result = perf_model.analysis_cost()
-
-                memory_result = perf_model.analysis_mem()
-
-                first_stage_mem_result = (
-                    memory_result
-                    if memory_result.get("first_stage") is None
-                    else memory_result.get("first_stage")
-                )
-
-                self.strategies.append(
-                    (
-                        cur_candidate_strategy,
-                        cost_result.get("mfu"),
-                        cost_result.get("throughput_per_accelerator"),
-                        cost_result.get("breakdown_result"),
-                        first_stage_mem_result.get("peak_cached_mem"),
-                    )
-                )
-            except AssertionError as err:
-                print(
-                    f"Error: {err}, skip this strategy {cur_candidate_strategy.to_dict()}"
-                )
-
+            except (AssertionError, ValueError, NotImplementedError) as err:
+                print(f"Invalid configuration: {err}, skip {params}")
                 continue
+
+            perf_model.run_estimate()
+
+            cost_result = perf_model.analysis_cost()
+
+            memory_result = perf_model.analysis_mem()
+
+            first_stage_mem_result = (
+                memory_result
+                if memory_result.get("first_stage") is None
+                else memory_result.get("first_stage")
+            )
+
+            self.strategies.append(
+                (
+                    cur_candidate_strategy,
+                    cost_result.get("mfu"),
+                    cost_result.get("throughput_per_accelerator"),
+                    cost_result.get("breakdown_result"),
+                    first_stage_mem_result.get("peak_mem"),
+                )
+            )
 
         self.strategies.sort(key=lambda x: x[1], reverse=True)
         top_k_strategies = self._get_top_k_strategies(k=topk)

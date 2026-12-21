@@ -43,7 +43,7 @@ def search(model, system):
         all_search_result=all_search_result,
         tp_search_list=[1],
         ep_search_list=[8, 16, 32, 64],
-        recompute_search_type=['no_recompute', 'full_block', 'selective_recompute'],
+        recompute_search_type=['no_recompute'],
         use_reserved_memory=False,
         dump_path=f"search_{perf_model.model_config.model_name}_{perf_model.system.sys_name}"
     )

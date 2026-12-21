@@ -105,6 +105,8 @@ MoE-related fields:
 Important note:
 
 - `dense_layers` is the number of dense transformer layers that appear before the MoE layers in the current model layout. It matters for stage-level memory and timing, especially with pipeline parallelism.
+- `capacity` is SimuMax's balanced MoE token budget scale. Routed tokens are modeled as `ceil(batch_size * seq_len * topk / expert_num) * expert_num * capacity`, so grouped expert GEMM shapes stay balanced and divisible by the expert count.
+- `moe_pad_expert_input_to_capacity` is soft-deprecated. It is still accepted in model JSON files for compatibility with older configs, but it no longer changes SimuMax routed-token shapes; use `capacity` to change the modeled token budget. Setting it to `false` should be treated as a balanced dropless approximation, not exact Megatron `--no-capacity` per-expert imbalance.
 
 MLA-related fields:
 
@@ -123,6 +125,7 @@ MoE / MLA checklist:
   - `moe_ffn_hidden_size`
   - `moe_shared_expert_intermediate_size`
   - `dense_layers`
+  - `capacity`
 - MLA users should double-check:
   - `attention_type="mla"`
   - `qk_head_dim`
@@ -130,6 +133,17 @@ MoE / MLA checklist:
   - `v_head_dim`
   - `q_lora_rank`
   - `kv_lora_rank`
+
+## Multi-token prediction and tied embeddings
+
+| Parameter | Default | Meaning |
+|---|---|---|
+| `mtp_num_layers` | `0` | Number of MTP layers in addition to the decoder `layer_num`. Zero disables MTP. |
+| `mtp_loss_scaling_factor` | `0.1` | Megatron MTP auxiliary-loss scale carried by the model configuration; this coefficient does not introduce a separate kernel-time term. |
+| `share_embeddings_and_output_weights` | `false` | Share the main input embedding and output weight for parameter/gradient ownership accounting. Placement and synchronization still follow the pipeline layout. |
+
+Place MTP blocks, optional MTP embedding lookup, and auxiliary loss with the
+strategy's `pipeline_model_parallel_layout`; see [layout tokens and limitations](strategy.md#custom-pipeline-layout).
 
 ## Vocabulary Padding
 

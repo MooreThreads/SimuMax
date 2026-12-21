@@ -597,8 +597,8 @@ def main():
             col1_1, col1_2 = st.columns(2)
             with col1_1:
                 recompute_granularity = st.selectbox(
-                    "重计算粒度",
-                    options=[None, "selective_recompute", "full_recompute"],
+                    "重计算模式",
+                    options=[None, "megatron_recompute"],
                     format_func=lambda x: "无" if x is None else x,
                     key='recompute_granularity'
                 )
@@ -608,35 +608,26 @@ def main():
                     value=st.session_state.get('recompute_layer_num', 0),
                     key='recompute_layer_num'
                 )
-            if recompute_granularity == "selective_recompute":
+            if recompute_granularity == "megatron_recompute":
                 with col1_2:
-                    attn_recompute = st.checkbox(
-                        "ATTENTION重计算",
-                        value=st.session_state.get('attn_recompute', False),
-                        key='attn_recompute'
-                    )
-                    mla_rms_recompute = st.checkbox(
-                        "MLA RMS重计算",
-                        value=st.session_state.get('mla_rms_recompute', False),
-                        key='mla_rms_recompute'
-                    )
-                    
-                    mlp_recompute = st.checkbox(
-                        "MLP重计算",
-                        value=st.session_state.get('mlp_recompute', False),
-                        key='mlp_recompute'
-                    )
-                    
-                    mlp_rms_recompute = st.checkbox(
-                        "MLP RMS重计算", 
-                        value=st.session_state.get('mlp_rms_recompute', False),
-                        key='mlp_rms_recompute'
+                    megatron_recompute_modules = st.multiselect(
+                        "Megatron重计算模块",
+                        options=[
+                            "layernorm",
+                            "mla_up_proj",
+                            "mlp",
+                            "moe",
+                            "moe_act",
+                            "shared_experts",
+                        ],
+                        default=st.session_state.get(
+                            'megatron_recompute_modules',
+                            ["layernorm", "mlp"],
+                        ),
+                        key='megatron_recompute_modules'
                     )
             else:
-                attn_recompute = False
-                mla_rms_recompute = False
-                mlp_recompute = False
-                mlp_rms_recompute = False
+                megatron_recompute_modules = []
 
     with col2:
         st.header("📈 分析结果")
@@ -705,18 +696,27 @@ def main():
 
 
                     # 4. set recompute strategy
-                    perf_model.strategy.enable_recompute = True
-                    if recompute_granularity == 'full_recompute':
-                        perf_model.strategy.recompute_granularity = 'full_block' 
-                    elif recompute_granularity == 'selective_recompute':
-                        perf_model.strategy.recompute_granularity = 'selective_recompute'
-                    else:
-                        perf_model.strategy.recompute_granularity = None
-                    perf_model.strategy.recompute_layer_num = recompute_layer_num
-                    perf_model.strategy.attn_recompute = attn_recompute
-                    perf_model.strategy.mla_rms_recompute = mla_rms_recompute
-                    perf_model.strategy.mlp_recompute = mlp_recompute
-                    perf_model.strategy.mlp_rms_recompute = mlp_rms_recompute
+                    recompute_enabled = (
+                        recompute_granularity == 'megatron_recompute'
+                        and recompute_layer_num > 0
+                        and bool(megatron_recompute_modules)
+                    )
+                    perf_model.strategy.enable_recompute = recompute_enabled
+                    perf_model.strategy.recompute_granularity = (
+                        'selective_recompute' if recompute_enabled else None
+                    )
+                    perf_model.strategy.recompute_layer_num = (
+                        recompute_layer_num if recompute_enabled else 0
+                    )
+                    perf_model.strategy.megatron_recompute = recompute_enabled
+                    perf_model.strategy.megatron_recompute_modules = (
+                        list(megatron_recompute_modules) if recompute_enabled else None
+                    )
+                    perf_model.strategy.attn_recompute = False
+                    perf_model.strategy.mla_rms_recompute = False
+                    perf_model.strategy.mlp_recompute = False
+                    perf_model.strategy.mlp_rms_recompute = False
+                    perf_model.strategy.recompute_variance = False
 
                     # 5. set dtype
                     perf_model.strategy.dtype = 'bf16'

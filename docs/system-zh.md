@@ -297,12 +297,16 @@ SimuMax的核心之一是实现了shape级别计算效率建模，这是性能�
     }
 }
 ```
-其中，default表示默认访存带宽及其效率；除了默认访存带宽，我们新增3个memory bound算子的算子微调效率，用户可以自定义：
+其中，default 表示默认访存带宽及其效率；除了默认访存带宽，还可以为 memory bound 算子配置算子微调效率：
 - permute_fwd表示permute前向的访存带宽及其效率
 - permute_bwd表示permute反向的访存带宽及其效率
 - ce表示cross entropy的访存带宽及其效率
 
 ## networks
+
+`networks` 定义可用链路的通信标定。策略可以通过 `tp_net` 或 `pp_net` 等字段
+指定其中一个名称。设为 `"auto"` 时，SimuMax 根据拓扑和并行规模推导。
+
 ### FC8
 是否为FC8互联。
 ### intra_with_pcie

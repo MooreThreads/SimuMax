@@ -433,7 +433,13 @@
                 },
                 "p2p": {
                     "scale": 1,
-                    "offset": 0
+                    "offset": 0,
+                    "efficient_factor": 0.8
+                },
+                "mooncake_pp": {
+                    "scale": 1,
+                    "offset": 0,
+                    "efficient_factor": 0.68
                 },
                 "all2all": {
                     "scale": 1,

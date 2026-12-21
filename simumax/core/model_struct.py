@@ -9,6 +9,7 @@ from simumax.core.utils import (
     human_readable_nums,
     human_readable_times,
     path_convert_to_str,
+    to_json_string,
 )
 
 
@@ -33,7 +34,16 @@ class InputOutputInfo:
     def shapes(self):
         return [tensor.shape for tensor in self.tensors]
 
-    def __getitem__(self, index: int) -> TensorSize:
+    def __len__(self):
+        return len(self.tensors)
+
+    def __iter__(self):
+        return iter(self.tensors)
+
+    def __bool__(self):
+        return bool(self.tensors)
+
+    def __getitem__(self, index):
         return self.tensors[index]
 
 
@@ -115,6 +125,7 @@ class ActivationInfo:
 
     activation_mem_cache: int = 0
     fwd_peak_mem_no_cache: int = 0
+    fwd_hook_live_bytes: int = 0
     fwd_peak_point = ""
 
     bwd_peak_mem_no_cache = 0
@@ -250,6 +261,12 @@ class ModuleMemoryInfo:
     moe_grad_bytes: int = 0
     moe_state_bytes: int = 0
     te_dummy_wgrad_shapes: Set[Tuple[int, int, int]] = field(default_factory=set)
+    # (numel, is_expert, state_bytes_per_param) per parameter, for optimizers
+    # whose sharding depends on individual parameters (see optimizer_state).
+    optimizer_params: Tuple[Tuple[int, bool, int], ...] = ()
+    # Muon Newton-Schulz FLOPs of each entry of ``optimizer_params`` (0 for
+    # parameters that fall back to Adam).
+    muon_ns_flops: Tuple[float, ...] = ()
 
     @property
     def all(self):
@@ -317,6 +334,8 @@ class ModuleMemoryInfo:
             moe_grad_bytes=self.moe_grad_bytes + other.moe_grad_bytes,
             moe_state_bytes=self.moe_state_bytes + other.moe_state_bytes,
             te_dummy_wgrad_shapes=self.te_dummy_wgrad_shapes | other.te_dummy_wgrad_shapes,
+            optimizer_params=self.optimizer_params + other.optimizer_params,
+            muon_ns_flops=self.muon_ns_flops + other.muon_ns_flops,
         )
 
 
@@ -344,7 +363,13 @@ class ModuleCostInfo:
 
     @property
     def all_time(self):
-        return self.fwd_time + self.fwd_net_time + self.bwd_time + self.bwd_net_time
+        return (
+            self.fwd_compute_time
+            + self.fwd_net_time
+            + self.bwd_grad_w_time
+            + self.bwd_grad_act_time
+            + self.bwd_net_time
+        )
 
     @property
     def recompute_time(self):
@@ -420,3 +445,15 @@ class Result:
 
     def get(self, key: str):
         return self.data.get(key, None)
+
+    def to_dict(self) -> dict:
+        return self.data
+
+    def to_json_string(self) -> str:
+        return to_json_string(self.data)
+
+    def __str__(self):
+        return self.to_json_string()
+
+    def __repr__(self):
+        return f"{self.__class__.__name__}({self.to_dict()})"
